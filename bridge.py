@@ -15,7 +15,9 @@ import re
 import time
 import logging
 import hashlib
+import hmac
 import json
+import secrets
 import html as html_lib
 import urllib.parse
 import threading
@@ -28,6 +30,7 @@ from pathlib import Path
 import requests
 from flask import Flask, request, Response, jsonify, render_template_string, send_file, session, redirect
 from lxml import etree
+from werkzeug.security import check_password_hash, generate_password_hash
 try:
     from dotenv import load_dotenv
     # .env im selben Verzeichnis wie bridge.py laden
@@ -185,6 +188,13 @@ _pending_captcha_token: Optional[str] = None
 _pending_captcha_event = threading.Event()
 _captcha_request_active = False  # True wenn auf Captcha gewartet wird
 _DEFAULT_TURKTORRENT_HCAPTCHA_SITEKEY = "18b46fe7-6021-408e-b14c-f318dbae672a"
+# Letztes Ergebnis eines Login-Versuchs (für die öffentliche Captcha-Seite).
+# Enthält bewusst nur ok/Text/Zähler – keine Cookies oder Zugangsdaten.
+_last_login_result = {"ok": None, "message": "", "seq": 0}
+_last_auto_login_attempt = 0.0
+_AUTO_LOGIN_RETRY_SECONDS = 2 * 3600
+_last_public_login_request = 0.0
+_PUBLIC_LOGIN_COOLDOWN_SECONDS = 60
 _pending_captcha_sitekey = _DEFAULT_TURKTORRENT_HCAPTCHA_SITEKEY
 _pending_captcha_host = "turktorrent.us"
 
@@ -210,10 +220,83 @@ def _extract_hcaptcha_sitekey(page_html: str) -> str:
         r'(?:sitekey|siteKey)\s*[:=]\s*["\']([A-Za-z0-9_-]{20,100})["\']',
     )
     for pattern in patterns:
-        match = re.search(pattern, page_html, flags=re.IGNORECASE)
-        if match:
-            return match.group(1)
+        for match in re.finditer(pattern, page_html, flags=re.IGNORECASE):
+            key = match.group(1)
+            # Cloudflare-Turnstile-Sitekeys beginnen immer mit "0x". Werden sie
+            # an hCaptcha übergeben, meldet das Widget nur "config issue".
+            if key.lower().startswith("0x"):
+                continue
+            return key
     return ""
+
+
+def _detect_tracker_captcha(page_html: str) -> dict:
+    """Erkennt, welches Captcha der Tracker im Login-Formular verwendet.
+
+    Gibt {"kind": "turnstile"|"hcaptcha"|"", "sitekey": str} zurück.
+    TurkTorrent ist Ende 2026 von hCaptcha auf Cloudflare Turnstile
+    umgestiegen (``<div class="tsue-turnstile" data-sitekey="0x4...">``).
+    """
+    html = page_html or ""
+    lowered = html.lower()
+    turnstile_markers = (
+        "tsue-turnstile", "cf-turnstile",
+        "challenges.cloudflare.com/turnstile",
+    )
+    if any(marker in lowered for marker in turnstile_markers):
+        match = re.search(
+            r'data-sitekey\s*=\s*["\'](0x[A-Za-z0-9_-]{10,100})["\']', html,
+        )
+        return {"kind": "turnstile", "sitekey": match.group(1) if match else ""}
+
+    hcaptcha_key = _extract_hcaptcha_sitekey(html)
+    if "h-captcha" in lowered or "hcaptcha.com" in lowered:
+        return {"kind": "hcaptcha", "sitekey": hcaptcha_key}
+    return {"kind": "", "sitekey": ""}
+
+
+def _solve_turnstile_via_flaresolverr(fs_api: str, session_id: str,
+                                      page_url: str,
+                                      timeout_seconds: int = 75) -> dict:
+    """Lässt FlareSolverr (>= 3.5) das Turnstile-Widget im echten Browser lösen.
+
+    Turnstile-Tokens sind an die Domain des Trackers gebunden und lassen sich
+    deshalb – anders als früher hCaptcha – nicht auf einer Bridge-Seite lösen.
+    FlareSolverr öffnet die Tracker-Seite selbst und liefert den Token unter
+    ``solution.turnstile_token`` zurück.
+    Gibt {"ok": bool, "token": str, "error": str} zurück.
+    """
+    try:
+        tabs = int(_config.get("turktorrent_turnstile_tabs", 7) or 7)
+    except (TypeError, ValueError):
+        tabs = 7
+    try:
+        resp = requests.post(fs_api, json={
+            "cmd": "request.get",
+            "url": page_url,
+            "session": session_id,
+            "maxTimeout": timeout_seconds * 1000,
+            "tabs_till_verify": tabs,
+        }, timeout=timeout_seconds + 30)
+        data = resp.json() if resp.content else {}
+    except requests.exceptions.Timeout:
+        return {"ok": False, "token": "", "error": "Turnstile: FlareSolverr-Timeout"}
+    except Exception as exc:
+        return {"ok": False, "token": "", "error": f"Turnstile: {str(exc)[:150]}"}
+
+    if data.get("status") != "ok":
+        detail = data.get("message") or f"HTTP {resp.status_code}"
+        return {"ok": False, "token": "", "error": f"Turnstile: {str(detail)[:150]}"}
+    token = str((data.get("solution") or {}).get("turnstile_token") or "").strip()
+    if not token:
+        return {
+            "ok": False, "token": "",
+            "error": (
+                "Turnstile: FlareSolverr hat keinen Token geliefert "
+                "(FlareSolverr 3.5 oder neuer nötig)"
+            ),
+        }
+    return {"ok": True, "token": token, "error": ""}
 
 
 def _normalize_bridge_url(value: str) -> str:
@@ -325,7 +408,8 @@ def _request_manual_captcha(site_url: str, timeout_minutes: int = 10,
 
 
 def _turktorrent_login(username: str, password: str, site_url: str,
-                       flaresolverr_url: str = "", captcha_token: str = "") -> dict:
+                       flaresolverr_url: str = "", captcha_token: str = "",
+                       allow_manual_captcha: bool = True) -> dict:
     """Fuehrt hoechstens einen Tracker-Login/Captcha-Dialog gleichzeitig aus.
 
     GUI-Test, manueller Refresh und Auto-Refresh koennen denselben Login fast
@@ -343,7 +427,8 @@ def _turktorrent_login(username: str, password: str, site_url: str,
 
     try:
         return _turktorrent_login_once(
-            username, password, site_url, flaresolverr_url, captcha_token
+            username, password, site_url, flaresolverr_url, captcha_token,
+            allow_manual_captcha=allow_manual_captcha,
         )
     finally:
         _login_attempt_lock.release()
@@ -351,11 +436,13 @@ def _turktorrent_login(username: str, password: str, site_url: str,
 
 def _turktorrent_login_once(username: str, password: str, site_url: str,
                             flaresolverr_url: str = "",
-                            captcha_token: str = "") -> dict:
+                            captcha_token: str = "",
+                            allow_manual_captcha: bool = True) -> dict:
     """
     Loggt sich bei TurkTorrent ein:
     1. FlareSolverr holt cf_clearance Cookie (Cloudflare umgehen)
-    2. hCaptcha wird manuell gelöst (per Telegram-Link) oder Token direkt übergeben
+    2. Captcha: Cloudflare Turnstile löst FlareSolverr automatisch; ein altes
+       hCaptcha wird manuell gelöst (per Telegram-Link) oder Token direkt übergeben
     3. Direkter HTTP-POST (requests) mit cf_clearance + stKey + Captcha-Token
        → FlareSolverr's request.post kann nicht verwendet werden, da dessen data:text/html-Trick
          den Seitenkontext verliert und TurkTorrent den Login ignoriert.
@@ -397,7 +484,10 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         fs_cookies = {c["name"]: c["value"] for c in solution1.get("cookies", []) if c.get("name") and c.get("value")}
         cf_clearance = fs_cookies.get("cf_clearance", "")
         page_html = solution1.get("response", "")
-        captcha_sitekey = _extract_hcaptcha_sitekey(page_html)
+        captcha_info = _detect_tracker_captcha(page_html)
+        captcha_sitekey = (
+            captcha_info["sitekey"] if captcha_info["kind"] == "hcaptcha" else ""
+        )
 
         if not cf_clearance:
             _cleanup_flaresolverr_session(fs_api, session_id)
@@ -410,8 +500,8 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         stkey_from_flare = stkey_match.group(1) if stkey_match else ""
         print(f"[COOKIE] stKey aus FlareSolverr-Seite: {stkey_from_flare}")
 
-        # FlareSolverr-Session schließen (wird nicht mehr benötigt)
-        _cleanup_flaresolverr_session(fs_api, session_id)
+        # Die FlareSolverr-Session bleibt offen: Für Turnstile löst derselbe
+        # Browser (gleiche IP, gleiches cf_clearance) gleich das Captcha.
 
         # ── Schritt 1b: Frischen stKey per direktem GET holen ──
         # Der stKey ist IP- und zeitbasiert. Wir holen einen frischen per requests.
@@ -429,9 +519,11 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         resp_get = http_session.get(site_url.rstrip("/") + "/", timeout=20)
         stkey = ""
         if resp_get.ok and "challenge" not in resp_get.text[:500].lower():
-            captcha_sitekey = (
-                _extract_hcaptcha_sitekey(resp_get.text) or captcha_sitekey
-            )
+            direct_captcha = _detect_tracker_captcha(resp_get.text)
+            if direct_captcha["kind"]:
+                captcha_info = direct_captcha
+                if direct_captcha["kind"] == "hcaptcha":
+                    captcha_sitekey = direct_captcha["sitekey"] or captcha_sitekey
             stkey_match2 = re.search(r'stKey:\s*"([^"]+)"', resp_get.text)
             if stkey_match2:
                 stkey = stkey_match2.group(1)
@@ -445,20 +537,41 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
             stkey = stkey_from_flare
 
         if not stkey:
+            _cleanup_flaresolverr_session(fs_api, session_id)
             return {"ok": False, "cookie": "", "user_agent": "", "error": "Kein stKey (CSRF-Token) extrahiert – Login nicht möglich"}
 
-        # ── Schritt 2: hCaptcha lösen (manuell per Telegram oder direkt übergeben) ──
+        # ── Schritt 2: Captcha lösen ──
+        captcha_kind = captcha_info["kind"]
+        print(f"[COOKIE] Captcha-Typ auf der Login-Seite: {captcha_kind or 'keins erkannt'}")
         if captcha_token:
-            print(f"[COOKIE] Schritt 2: hCaptcha-Token direkt übergeben ({captcha_token[:30]}...)")
+            print(f"[COOKIE] Schritt 2: Captcha-Token direkt übergeben ({captcha_token[:20]}...)")
             captcha_result = {"ok": True, "token": captcha_token, "error": ""}
-        else:
-            print("[COOKIE] Schritt 2: hCaptcha manuell lösen (Telegram)...")
-            captcha_result = _request_manual_captcha(
-                site_url, sitekey=captcha_sitekey
+        elif captcha_kind == "turnstile":
+            print("[COOKIE] Schritt 2: Cloudflare Turnstile automatisch via FlareSolverr lösen...")
+            captcha_result = _solve_turnstile_via_flaresolverr(
+                fs_api, session_id, site_url.rstrip("/") + "/"
             )
+            if captcha_result["ok"]:
+                print(f"[COOKIE] ✅ Turnstile-Token erhalten ({captcha_result['token'][:20]}...)")
+        elif captcha_kind == "hcaptcha" or 'security_enable_captcha: "1"' in page_html:
+            if not allow_manual_captcha:
+                captcha_result = {
+                    "ok": False, "token": "",
+                    "error": "Manuelles hCaptcha nötig – bitte Login über den Telegram-Link starten",
+                }
+            else:
+                print("[COOKIE] Schritt 2: hCaptcha manuell lösen (Telegram)...")
+                captcha_result = _request_manual_captcha(
+                    site_url, sitekey=captcha_sitekey
+                )
+        else:
+            print("[COOKIE] Schritt 2: Kein Captcha auf der Login-Seite – Login ohne Token")
+            captcha_result = {"ok": True, "token": "", "error": ""}
+
+        _cleanup_flaresolverr_session(fs_api, session_id)
 
         if not captcha_result["ok"]:
-            return {"ok": False, "cookie": "", "user_agent": "", "error": f"hCaptcha lösen fehlgeschlagen: {captcha_result['error']}"}
+            return {"ok": False, "cookie": "", "user_agent": "", "error": f"Captcha lösen fehlgeschlagen: {captcha_result['error']}"}
 
         hcaptcha_token = captcha_result["token"]
 
@@ -531,8 +644,6 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         # Alle Cookies aus der HTTP-Session sammeln
         session_cookies = dict(http_session.cookies)
         print(f"[COOKIE] Session-Cookies nach Login: {list(session_cookies.keys())}")
-        for k, v in session_cookies.items():
-            print(f"[COOKIE]   {k} = {v[:40]}...")
 
         # TSUE-Variablen aus HTML extrahieren (Login-Indikator)
         _member_id_match = re.search(r'memberid:\s*"([^"]+)"', response_html)
@@ -1016,10 +1127,15 @@ def _send_session_expired_alert(reason: str = ""):
             "Login extern / Tailscale starten</a>"
         )
 
+    reason_line = (
+        f"Automatischer Login nicht möglich: {html_lib.escape(reason[:200])}\n\n"
+        if reason else ""
+    )
     message_id = _send_telegram_alert(
         "⚠️ <b>TurkTorrent-Session abgelaufen</b>\n\n"
-        "Die Bridge wartet auf dich und sendet nicht automatisch weitere Captchas.\n\n"
-        "Öffne einen Link, um genau eine neue Captcha-Anforderung zu starten:\n\n"
+        f"{reason_line}"
+        "Die Bridge wartet auf dich und startet keine Login-Schleife.\n\n"
+        "Öffne einen Link, um genau einen neuen Login-Versuch zu starten:\n\n"
         f"{links}"
     )
     if not message_id:
@@ -1084,7 +1200,14 @@ def _clear_session_expired_alert():
     _save_config(_config)
 
 
-def _do_cookie_refresh(force_login: bool = False):
+def _record_login_result(ok: bool, message: str):
+    """Merkt sich das Ergebnis für /captcha-status (ohne Geheimnisse)."""
+    _last_login_result["ok"] = bool(ok)
+    _last_login_result["message"] = str(message or "")[:200]
+    _last_login_result["seq"] = int(_last_login_result.get("seq", 0)) + 1
+
+
+def _do_cookie_refresh(force_login: bool = False, automatic: bool = False):
     """Führt einen Cookie-Refresh durch: FlareSolverr Login → Jackett Update.
 
     Der automatische Pfad bewahrt einen noch gültigen Cookie. Der ausdrücklich
@@ -1126,10 +1249,13 @@ def _do_cookie_refresh(force_login: bool = False):
     elif current_cookie and force_login:
         print("[COOKIE] Manueller Captcha-Test: gültigen Cookie bewusst neu anmelden")
 
-    print(f"[COOKIE] Starte TurkTorrent Cookie-Refresh via FlareSolverr + manuelles hCaptcha für User '{username}'...")
+    print(f"[COOKIE] Starte TurkTorrent Cookie-Refresh via FlareSolverr für User '{username}'...")
 
-    # Login via FlareSolverr + manuelles hCaptcha
-    login_result = _turktorrent_login(username, password, site_url, flaresolverr_url)
+    # Login via FlareSolverr (Turnstile automatisch, hCaptcha manuell)
+    login_result = _turktorrent_login(
+        username, password, site_url, flaresolverr_url,
+        allow_manual_captcha=not automatic,
+    )
     if not login_result["ok"]:
         if login_result.get("already_running"):
             return login_result
@@ -1137,10 +1263,14 @@ def _do_cookie_refresh(force_login: bool = False):
         _config["turktorrent_cookie_status"] = msg
         _save_config(_config)
         print(f"[COOKIE] {msg}")
-        _send_telegram_alert(f"❌ <b>Cookie-Refresh fehlgeschlagen</b>\n{login_result['error']}")
+        _record_login_result(False, f"Login fehlgeschlagen: {login_result['error']}")
+        if not automatic:
+            # Der automatische Pfad meldet sich gesammelt über die angepinnte
+            # Session-Warnung, damit keine Telegram-Flut entsteht.
+            _send_telegram_alert(f"❌ <b>Cookie-Refresh fehlgeschlagen</b>\n{html_lib.escape(login_result['error'])}")
         return {"ok": False, "error": login_result["error"]}
 
-    print(f"[COOKIE] Login erfolgreich. Cookie: {login_result['cookie'][:50]}...")
+    print(f"[COOKIE] Login erfolgreich ({len(login_result['cookie'])} Zeichen Cookie).")
 
     # Den frisch bestaetigten Tracker-Cookie sofort sichern. Jackett prueft beim
     # Config-POST gleichzeitig seine HTML-Definition. Wenn sich dort nur ein
@@ -1163,6 +1293,7 @@ def _do_cookie_refresh(force_login: bool = False):
         _config["turktorrent_cookie_status"] = msg
         _save_config(_config)
         print(f"[COOKIE] {msg}")
+        _record_login_result(False, "Login OK, aber Cookie konnte nicht in Jackett eingetragen werden")
         _send_telegram_alert(f"⚠️ <b>Jackett-Update fehlgeschlagen</b>\nLogin war OK, aber Cookie konnte nicht in Jackett eingetragen werden.\n{update_result['error']}")
         return {"ok": False, "error": update_result["error"]}
 
@@ -1173,6 +1304,7 @@ def _do_cookie_refresh(force_login: bool = False):
     _config["turktorrent_last_cookie_check"] = refreshed_at
     _save_config(_config)
     print(f"[COOKIE] {msg}")
+    _record_login_result(True, "Login erfolgreich – Cookie an Jackett übergeben")
     _send_telegram_alert(f"✅ <b>Cookie erfolgreich aktualisiert!</b>\nJackett wurde mit neuen TurkTorrent-Cookies versorgt.")
     # ARR kann den Indexer nach dem vorherigen Loginfehler weiterhin sperren.
     # Nach erfolgreicher Reparatur sofort eine abgesicherte Reaktivierung planen.
@@ -1181,7 +1313,15 @@ def _do_cookie_refresh(force_login: bool = False):
 
 
 def _cookie_refresh_loop():
-    """Prüft die Session und wartet nach Ablauf auf einen bewussten User-Start."""
+    """Prüft die Session und meldet sich nach Ablauf selbst wieder an.
+
+    Cloudflare Turnstile löst FlareSolverr ohne Zutun. Nur wenn das scheitert
+    (oder der Tracker wieder ein manuelles hCaptcha verlangt), wartet die
+    Bridge über eine angepinnte Telegram-Nachricht auf einen bewussten Start.
+    Automatische Versuche sind auf einen pro ``_AUTO_LOGIN_RETRY_SECONDS``
+    begrenzt, damit das Tracker-Konto nicht durch Fehlversuche gesperrt wird.
+    """
+    global _last_auto_login_attempt
     # Beim ersten Start kurz warten bis alles initialisiert ist
     time.sleep(30)
 
@@ -1227,11 +1367,23 @@ def _cookie_refresh_loop():
                 _config["turktorrent_cookie_status"] = f"⚠️ Cookie abgelaufen: {validation['error']}"
                 _save_config(_config)
 
-            # Kein automatischer Login und damit keine Captcha-Schleife. Eine
-            # einzelne angepinnte Telegram-Nachricht wartet auf den User.
-            _send_session_expired_alert(
+            reason = (
                 validation.get("error", "") if current_cookie else "Kein Cookie vorhanden"
             )
+            now = time.time()
+            if now - _last_auto_login_attempt >= _AUTO_LOGIN_RETRY_SECONDS:
+                _last_auto_login_attempt = now
+                print("[COOKIE] 🤖 Versuche automatischen Login (Turnstile via FlareSolverr)...")
+                with _cookie_refresh_lock:
+                    auto_result = _do_cookie_refresh(force_login=True, automatic=True)
+                if auto_result.get("ok"):
+                    time.sleep(CHECK_INTERVAL)
+                    continue
+                reason = auto_result.get("error") or reason
+
+            # Keine Login-Schleife: Eine einzelne angepinnte Telegram-Nachricht
+            # wartet auf den User.
+            _send_session_expired_alert(reason)
 
             time.sleep(CHECK_INTERVAL)
         except Exception as e:
@@ -3307,7 +3459,7 @@ def health():
     return {
         "status": "ok",
         "bridge": "TurkARRBridge",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "title_cache": stats,
         "upstream": UPSTREAM_TORZNAB_URL,
         "sonarr": SONARR_URL,
@@ -4083,14 +4235,14 @@ async function refreshCookieNow() {
 
 async function testTurkTorrentLogin() {
   try {
-    toast('🧪 Login starten... (Telegram-Captcha wird angefordert)', 'ok');
+    toast('🧪 Login starten... (Turnstile wird automatisch gelöst, das kann ~1 Min dauern)', 'ok');
     const cfg = gatherConfig();
     const r = await api('/gui/api/test-turktorrent-login', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({username: cfg.turktorrent_username, password: cfg.turktorrent_password, site_url: cfg.turktorrent_site_url, flaresolverr_url: cfg.flaresolverr_url})
     });
     if (r.ok) {
-      toast('✅ Login erfolgreich! Cookie: ' + (r.cookie || '').substring(0, 50) + '...', 'ok');
+      toast('✅ Login erfolgreich! Cookie wurde gespeichert.', 'ok');
     } else {
       toast('❌ ' + (r.error || 'Login fehlgeschlagen'), 'err');
     }
@@ -4279,8 +4431,33 @@ async function testTelegram() {
   } catch(e) { toast('Fehler: ' + e.message, 'err'); }
 }
 
-function downloadBackup() {
-  window.location.href = '/gui/api/backup';
+async function downloadBackup() {
+  const pw = window.prompt(
+    'Für ein VOLLSTÄNDIGES Backup (inkl. API-Keys und Passwörter) dein GUI-Passwort eingeben.\n' +
+    'Leer lassen = Backup ohne Geheimnisse.'
+  );
+  if (pw === null) return;
+  if (!pw) { window.location.href = '/gui/api/backup'; return; }
+  try {
+    const r = await fetch('/gui/api/backup', {
+      method: 'POST', cache: 'no-store',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pw})
+    });
+    if (!r.ok) {
+      let msg = 'HTTP ' + r.status;
+      try { msg = (await r.json()).error || msg; } catch(e) {}
+      toast('❌ ' + msg, 'err');
+      return;
+    }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'bridge_backup_full.json';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  } catch(e) { toast('❌ ' + e.message, 'err'); }
 }
 
 async function uploadRestore(input) {
@@ -4867,9 +5044,158 @@ def _start_update_check_thread():
 # GitHub Update-Check Thread direkt starten (auch unter gunicorn)
 _start_update_check_thread()
 
-import os as _os
-app.secret_key = _os.environ.get("TAB_SECRET_KEY", "turk-arr-bridge-secret-2024")
+# ============================================================
+# GUI-Sicherheit
+# ============================================================
+
+# Dieser Wert stand früher als Fallback im öffentlichen Code. Er wird nie
+# wieder akzeptiert – sonst könnte jeder ein GUI-Login-Cookie fälschen.
+_LEAKED_SECRET_KEYS = {"turk-arr-bridge-secret-2024"}
+
+
+def _load_or_create_secret_key() -> str:
+    """Liefert den Flask-Signaturschlüssel für GUI-Sessions.
+
+    Reihenfolge: ``TAB_SECRET_KEY`` (Env) → Schlüsseldatei im Config-Volume →
+    neu erzeugter Zufallsschlüssel, der dort mit Rechten 600 gespeichert wird.
+    """
+    env_key = os.environ.get("TAB_SECRET_KEY", "").strip()
+    if env_key and env_key not in _LEAKED_SECRET_KEYS and len(env_key) >= 16:
+        return env_key
+    if env_key:
+        print("[SECURITY] ⚠️ TAB_SECRET_KEY ist unsicher (bekannt oder < 16 Zeichen) "
+              "und wird ignoriert – nutze stattdessen einen Zufallsschlüssel.")
+
+    key_file = os.environ.get(
+        "TAB_SECRET_KEY_FILE",
+        os.path.join(os.path.dirname(CONFIG_FILE) or ".", ".gui_secret_key"),
+    )
+    try:
+        with open(key_file, "r", encoding="utf-8") as fh:
+            stored = fh.read().strip()
+        if len(stored) >= 32 and stored not in _LEAKED_SECRET_KEYS:
+            return stored
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"[SECURITY] ⚠️ Schlüsseldatei nicht lesbar ({exc})")
+
+    new_key = secrets.token_hex(32)
+    try:
+        Path(key_file).parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(new_key)
+        print(f"[SECURITY] 🔑 Neuer GUI-Sitzungsschlüssel erzeugt ({key_file})")
+    except OSError as exc:
+        print(f"[SECURITY] ⚠️ Schlüssel konnte nicht gespeichert werden ({exc}) – "
+              "GUI-Logins gelten nur bis zum nächsten Neustart.")
+    return new_key
+
+
+app.secret_key = _load_or_create_secret_key()
 app.permanent_session_lifetime = timedelta(days=30)
+app.config.update(
+    SESSION_COOKIE_NAME="tab_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("TAB_COOKIE_SECURE", "").lower() in ("1", "true", "yes"),
+)
+
+# Felder, die nie im Klartext an den Browser gehen.
+_SECRET_CONFIG_KEYS = (
+    "sonarr_api_key", "radarr_api_key", "jackett_api_key",
+    "jackett_admin_password", "qbit_pass", "telegram_bot_token",
+    "turktorrent_password", "turktorrent_current_cookie",
+)
+_SECRET_MASK = "••••••••"
+# Werte, die Restore/Config-Speichern nie verändern darf.
+_PROTECTED_CONFIG_KEYS = ("gui_user", "gui_pass")
+
+
+def _mask_config(cfg: dict) -> dict:
+    """Kopie der Config ohne GUI-Passwort und mit maskierten Geheimnissen."""
+    safe = {k: v for k, v in cfg.items() if k != "gui_pass"}
+    for key in _SECRET_CONFIG_KEYS:
+        if safe.get(key):
+            safe[key] = _SECRET_MASK
+    return safe
+
+
+def _unmask(key: str, value):
+    """Ersetzt den Platzhalter aus der GUI wieder durch den gespeicherten Wert."""
+    if key in _SECRET_CONFIG_KEYS and value == _SECRET_MASK:
+        return _config.get(key, "")
+    return value
+
+
+def _is_password_hash(value: str) -> bool:
+    return str(value or "").startswith(("scrypt:", "pbkdf2:"))
+
+
+def _hash_gui_password(password: str) -> str:
+    return generate_password_hash(password)
+
+
+def _verify_gui_password(password: str, stored: str) -> bool:
+    """Prüft das GUI-Passwort (Hash oder – nur zur Migration – Klartext)."""
+    stored = str(stored or "")
+    if not stored or not password:
+        return False
+    if _is_password_hash(stored):
+        try:
+            return check_password_hash(stored, password)
+        except Exception:
+            return False
+    return hmac.compare_digest(password.encode("utf-8"), stored.encode("utf-8"))
+
+
+def _migrate_plaintext_gui_password():
+    """Ersetzt ein Klartext-GUI-Passwort in der Config durch einen Hash."""
+    global _config
+    stored = str(_config.get("gui_pass", "") or "").strip()
+    if stored and not _is_password_hash(stored):
+        _config["gui_pass"] = _hash_gui_password(stored)
+        _save_config(_config)
+        print("[SECURITY] 🔒 GUI-Passwort in der Config wird jetzt gehasht gespeichert")
+
+
+try:
+    _migrate_plaintext_gui_password()
+except Exception as _exc:  # pragma: no cover – darf den Start nie verhindern
+    print(f"[SECURITY] ⚠️ Passwort-Migration fehlgeschlagen: {_exc}")
+
+
+# Einfache Bremse gegen Passwort-Raten: 5 Fehlversuche → 15 Min Sperre je IP.
+_LOGIN_MAX_FAILURES = 5
+_LOGIN_LOCK_SECONDS = 15 * 60
+_login_failures: dict = {}
+_login_failures_lock = threading.Lock()
+
+
+def _login_locked(ip: str) -> bool:
+    with _login_failures_lock:
+        entry = _login_failures.get(ip)
+        if not entry:
+            return False
+        count, first = entry
+        if time.time() - first > _LOGIN_LOCK_SECONDS:
+            _login_failures.pop(ip, None)
+            return False
+        return count >= _LOGIN_MAX_FAILURES
+
+
+def _register_login_failure(ip: str):
+    with _login_failures_lock:
+        count, first = _login_failures.get(ip, (0, time.time()))
+        if time.time() - first > _LOGIN_LOCK_SECONDS:
+            count, first = 0, time.time()
+        _login_failures[ip] = (count + 1, first)
+
+
+def _clear_login_failures(ip: str):
+    with _login_failures_lock:
+        _login_failures.pop(ip, None)
 
 LOGIN_HTML = r"""
 <!DOCTYPE html><html lang="de">
@@ -5163,12 +5489,24 @@ def gui_login():
     if not (user and pw):
         return redirect("/gui/setup")
     if request.method == "POST":
+        client_ip = request.remote_addr or "?"
+        if _login_locked(client_ip):
+            return render_template_string(
+                LOGIN_HTML,
+                error="Zu viele Fehlversuche – bitte 15 Minuten warten.",
+            ), 429
         req_user = request.form.get("username", "").strip()
         req_pw   = request.form.get("password", "").strip()
-        if req_user == user and req_pw == pw:
+        user_ok = hmac.compare_digest(req_user.encode("utf-8"), user.encode("utf-8"))
+        if _verify_gui_password(req_pw, pw) and user_ok:
+            _clear_login_failures(client_ip)
+            if not _is_password_hash(pw):
+                _migrate_plaintext_gui_password()
+            session.clear()
             session.permanent = True
             session["gui_authenticated"] = True
             return redirect("/gui/")
+        _register_login_failure(client_ip)
         return render_template_string(LOGIN_HTML, error="Falscher Benutzername oder Passwort.")
     return render_template_string(LOGIN_HTML, error="")
 
@@ -5190,7 +5528,7 @@ def gui_setup():
         if new_pw != new_pw2:
             return render_template_string(SETUP_HTML, error="Passwörter stimmen nicht überein.")
         cfg["gui_user"] = new_user
-        cfg["gui_pass"] = new_pw
+        cfg["gui_pass"] = _hash_gui_password(new_pw)
         _save_config(cfg)
         global _config
         _config = cfg
@@ -5385,6 +5723,7 @@ def gui_test_connections():
 @app.route("/gui/api/test-single", methods=["POST"])
 def gui_test_single():
     data = request.json or {}
+    data = {k: _unmask(k, v) for k, v in data.items()}
     service = data.get("service", "")
     if service == "sonarr":
         url = data.get("sonarr_url", SONARR_URL)
@@ -5445,7 +5784,7 @@ def gui_test_single():
 def gui_test_telegram():
     """Sendet eine Test-Nachricht über Telegram."""
     data = request.json or {}
-    token = data.get("token", TELEGRAM_BOT_TOKEN)
+    token = _unmask("telegram_bot_token", data.get("token", TELEGRAM_BOT_TOKEN))
     chat_id = data.get("chat_id", TELEGRAM_CHAT_ID)
     if not token or not chat_id:
         return jsonify({"ok": False, "error": "Bot Token und Chat ID erforderlich"})
@@ -5464,10 +5803,11 @@ def gui_test_telegram():
 
 @app.route("/gui/api/config", methods=["GET"])
 def gui_get_config():
-    # gui_pass nicht zurückgeben – wird im Frontend nie angezeigt
-    # verhindert, dass saveConfig() das Passwort mit leerem Wert überschreibt
-    safe = {k: v for k, v in _config.items() if k != "gui_pass"}
-    return jsonify(safe)
+    # gui_pass nie zurückgeben; API-Keys, Passwörter, Bot-Token und Cookies
+    # nur als Platzhalter. Beim Speichern bleibt ein Platzhalter unverändert.
+    response = jsonify(_mask_config(_config))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/gui/api/config", methods=["POST"])
@@ -5484,8 +5824,11 @@ def gui_save_config():
     for k in _DEFAULT_CONFIG:
         if k in data and data[k] is not None:
             val = data[k]
-            # gui_pass nie mit leerem Wert überschreiben (Passwortfeld wird leer gesendet)
-            if k == "gui_pass" and str(val).strip() == "":
+            # Das GUI-Passwort ändert nur /gui/api/change-password.
+            if k == "gui_pass":
+                continue
+            # Platzhalter = Feld wurde nicht angefasst → gespeicherten Wert behalten
+            if k in _SECRET_CONFIG_KEYS and val == _SECRET_MASK:
                 continue
             if k in (
                 "bridge_port", "cache_ttl_seconds",
@@ -5612,7 +5955,10 @@ def gui_test_turktorrent_login():
     """Testet den TurkTorrent Login via FlareSolverr (Captcha per Telegram)."""
     data = request.json or {}
     username = data.get("username", _config.get("turktorrent_username", ""))
-    password = data.get("password", _config.get("turktorrent_password", ""))
+    password = _unmask(
+        "turktorrent_password",
+        data.get("password", _config.get("turktorrent_password", "")),
+    )
     site_url = data.get("site_url", _config.get("turktorrent_site_url", "https://turktorrent.us"))
     flaresolverr_url = data.get("flaresolverr_url", _config.get("flaresolverr_url", ""))
 
@@ -5622,6 +5968,8 @@ def gui_test_turktorrent_login():
         return jsonify({"ok": False, "error": "FlareSolverr URL erforderlich"})
 
     result = _turktorrent_login(username, password, site_url, flaresolverr_url)
+    result = dict(result)
+    result.pop("cookie", None)  # Cookie bleibt serverseitig
     return jsonify(result)
 
 
@@ -5653,11 +6001,11 @@ def gui_change_password():
     old_pass = data.get("old_pass", "")
     new_pass = data.get("new_pass", "").strip()
     current_pw = _config.get("gui_pass", "").strip()
-    if not old_pass or old_pass.strip() != current_pw:
+    if not old_pass or not _verify_gui_password(old_pass.strip(), current_pw):
         return jsonify({"ok": False, "error": "wrong_password"}), 403
     if not new_pass:
         return jsonify({"ok": False, "error": "empty"}), 400
-    _config["gui_pass"] = new_pass
+    _config["gui_pass"] = _hash_gui_password(new_pass)
     _save_config(_config)
     logger.info("GUI Passwort über Settings geändert")
     return jsonify({"ok": True})
@@ -5697,16 +6045,42 @@ def gui_search():
     })
 
 
-@app.route("/gui/api/backup", methods=["GET"])
+@app.route("/gui/api/backup", methods=["GET", "POST"])
 def gui_backup():
-    """Konfiguration als JSON-Datei herunterladen."""
-    import io
-    cfg_copy = dict(_config)
+    """Konfiguration als JSON-Datei herunterladen.
+
+    GET liefert ein Backup ohne Geheimnisse (Platzhalter). Ein vollständiges
+    Backup inkl. API-Keys/Passwörtern gibt es nur per POST mit erneut
+    eingegebenem GUI-Passwort. Das GUI-Passwort selbst ist nie enthalten.
+    """
+    full = False
+    if request.method == "POST":
+        data = request.json or {}
+        client_ip = request.remote_addr or "?"
+        if _login_locked(client_ip):
+            return jsonify({"ok": False, "error": "Zu viele Fehlversuche – bitte warten"}), 429
+        if not _verify_gui_password(str(data.get("password", "")).strip(),
+                                    _config.get("gui_pass", "")):
+            _register_login_failure(client_ip)
+            return jsonify({"ok": False, "error": "Falsches Passwort"}), 403
+        _clear_login_failures(client_ip)
+        full = True
+
+    if full:
+        cfg_copy = {k: v for k, v in _config.items() if k not in _PROTECTED_CONFIG_KEYS}
+        filename = "bridge_backup_full.json"
+    else:
+        cfg_copy = _mask_config(_config)
+        cfg_copy.pop("gui_user", None)
+        filename = "bridge_backup.json"
     data = json.dumps(cfg_copy, indent=2, ensure_ascii=False).encode("utf-8")
     return Response(
         data,
         mimetype="application/json",
-        headers={"Content-Disposition": "attachment; filename=bridge_backup.json"}
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+            "Cache-Control": "no-store",
+        }
     )
 
 
@@ -5720,6 +6094,7 @@ def gui_restore():
     global BOXSET_AUTO_DOWNLOAD, BOXSET_PREFER_SEEDERS
     global TURKTORRENT_USERNAME, TURKTORRENT_PASSWORD, TURKTORRENT_COOKIE_AUTO_REFRESH
     global TURKTORRENT_COOKIE_INTERVAL, TURKTORRENT_SITE_URL, TURKTORRENT_JACKETT_INDEXER_ID
+    global FLARESOLVERR_URL
     try:
         uploaded = request.json or {}
         if not uploaded:
@@ -5727,6 +6102,12 @@ def gui_restore():
         for k in _DEFAULT_CONFIG:
             if k in uploaded and uploaded[k] is not None:
                 val = uploaded[k]
+                # GUI-Zugang wird nie per Backup überschrieben; Platzhalter
+                # aus einem "sicheren" Backup lassen bestehende Werte stehen.
+                if k in _PROTECTED_CONFIG_KEYS:
+                    continue
+                if k in _SECRET_CONFIG_KEYS and val == _SECRET_MASK:
+                    continue
                 if k in (
                     "bridge_port", "cache_ttl_seconds",
                     "arr_indexer_heal_interval_minutes",
@@ -5834,10 +6215,10 @@ h1{font-size:1.3rem;margin-bottom:6px}
     <path d="M21.5 12.5a10 10 0 0 1-16.5 5.7L2.5 16"/>
   </svg>
 </button>
-<h1>🔐 TurkTorrent hCaptcha</h1>
-<p class="sub">Captcha lösen → Token wird automatisch an die Bridge gesendet</p>
+<h1>🔐 TurkTorrent Login</h1>
+<p class="sub">Cloudflare Turnstile löst die Bridge automatisch.<br>Nur ein hCaptcha müsstest du hier selbst lösen.</p>
 {% if not active %}
-<div id="status" class="inactive">⏸️ Kein Captcha angefordert.<br>Die Bridge wartet gerade nicht auf eine Lösung.</div>
+<div id="status" class="inactive">⏸️ Gerade läuft kein Login.<br>Tippe auf ↻, um einen neuen TurkTorrent-Login zu starten.</div>
 {% else %}
 <div class="h-captcha" id="captchaMount"></div>
 <div id="status" class="waiting">⏳ Captcha wird geladen…</div>
@@ -5909,14 +6290,14 @@ function requestNewCaptcha() {
   btn.classList.add('spinning');
   btn.disabled = true;
   st.className = 'waiting';
-  st.textContent = '⏳ Cookie-Refresh wird gestartet… Captcha erscheint gleich.';
+  st.textContent = '⏳ Login wird gestartet…';
 
   fetch('/captcha-request-new', {method: 'POST', cache: 'no-store'})
   .then(r => r.json())
   .then(d => {
     if (d.ok) {
-      // Poll until captcha is active, then reload
-      pollForCaptcha();
+      // Warten bis ein manuelles Captcha erscheint oder der Login fertig ist
+      pollForCaptcha(Number(d.seq || 0));
     } else {
       btn.classList.remove('spinning');
       btn.disabled = false;
@@ -5932,19 +6313,42 @@ function requestNewCaptcha() {
   });
 }
 
-function pollForCaptcha() {
+function finishLogin(ok, message) {
+  const st = document.getElementById('status');
+  const btn = document.getElementById('refreshBtn');
+  btn.classList.remove('spinning');
+  btn.disabled = false;
+  if (ok) {
+    st.className = 'ok';
+    st.innerHTML = '✅ Login erfolgreich!<br>Du kannst diese Seite schließen.';
+  } else {
+    st.className = 'err';
+    st.textContent = '❌ ' + (message || 'Login fehlgeschlagen');
+  }
+}
+
+function pollForCaptcha(startSeq) {
   let attempts = 0;
-  const maxAttempts = 60; // max 60s
+  const maxAttempts = 240; // Turnstile + Jackett-Update können ~1–2 Min dauern
   const iv = setInterval(() => {
     attempts++;
     fetch('/captcha-status?ts=' + Date.now(), {cache: 'no-store'})
     .then(r => r.json())
     .then(d => {
+      const res = d.last_result || {};
       if (d.active) {
         clearInterval(iv);
         const url = new URL(window.location.href);
+        url.searchParams.delete('autostart');
         url.searchParams.set('request', Date.now().toString());
         window.location.replace(url.toString());
+      } else if (Number(res.seq || 0) > startSeq && !d.login_running) {
+        clearInterval(iv);
+        finishLogin(res.ok === true, res.message);
+      } else if (d.login_running) {
+        const st = document.getElementById('status');
+        st.className = 'waiting';
+        st.textContent = '⏳ Automatischer Login läuft (Cloudflare Turnstile wird gelöst)…';
       } else if (attempts >= maxAttempts) {
         clearInterval(iv);
         const st = document.getElementById('status');
@@ -5952,7 +6356,7 @@ function pollForCaptcha() {
         btn.classList.remove('spinning');
         btn.disabled = false;
         st.className = 'err';
-        st.textContent = '❌ Timeout – Captcha wurde nicht angefordert.';
+        st.textContent = '❌ Timeout – kein Ergebnis vom Login erhalten.';
       }
     })
     .catch(() => {});
@@ -6003,10 +6407,22 @@ def captcha_callback():
 @app.route("/captcha-request-new", methods=["POST"])
 def captcha_request_new():
     """Startet einen neuen Cookie-Refresh im Hintergrund (triggert neues Captcha)."""
-    if _captcha_request_active or _login_attempt_lock.locked():
+    global _last_public_login_request
+    seq = int(_last_login_result.get("seq", 0))
+    if (_captcha_request_active or _login_attempt_lock.locked()
+            or _cookie_refresh_lock.locked()):
         return jsonify({
             "ok": True,
+            "seq": seq,
             "message": "Login-/Captcha-Anforderung läuft bereits",
+        })
+    # Der Endpunkt ist ohne GUI-Login erreichbar (Telegram-Link). Damit niemand
+    # durch Dauer-Aufrufe Fehl-Logins beim Tracker provoziert, gilt ein Cooldown.
+    if time.time() - _last_public_login_request < _PUBLIC_LOGIN_COOLDOWN_SECONDS:
+        return jsonify({
+            "ok": False,
+            "seq": seq,
+            "error": "Bitte eine Minute warten, bevor ein neuer Login gestartet wird",
         })
 
     # Prüfen ob FlareSolverr + Credentials konfiguriert sind
@@ -6023,9 +6439,10 @@ def captcha_request_new():
         with _cookie_refresh_lock:
             _do_cookie_refresh(force_login=True)
 
+    _last_public_login_request = time.time()
     t = threading.Thread(target=_bg_refresh, daemon=True)
     t.start()
-    return jsonify({"ok": True, "message": "Neuer Login gestartet – Captcha erscheint gleich"})
+    return jsonify({"ok": True, "seq": seq, "message": "Neuer Login gestartet"})
 
 
 @app.route("/captcha-status")
@@ -6034,6 +6451,8 @@ def captcha_status():
     response = jsonify({
         "active": _captcha_request_active,
         "waiting": _captcha_request_active and not _pending_captcha_event.is_set(),
+        "login_running": _cookie_refresh_lock.locked() or _login_attempt_lock.locked(),
+        "last_result": dict(_last_login_result),
     })
     response.headers["Cache-Control"] = "no-store, max-age=0"
     return response

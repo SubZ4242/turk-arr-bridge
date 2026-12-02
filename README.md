@@ -57,13 +57,14 @@ The bridge:
 - 📦 **BoxSet fallback** — auto-downloads complete series BoxSets via qBittorrent when no season pack exists
 - 🔄 **Version-robust qBittorrent WebAPI** — supports legacy responses as well as qBittorrent 5.2+ (`204` responses and port-specific session cookies)
 - 🩺 **Sonarr/Radarr indexer self-healing** — safely clears persistent ARR backoff after Jackett/tracker recovery
-- 📱 **Tailscale-safe Telegram captcha** — optional external URL plus separate LAN/external links in each bot message
+- 🤖 **Automatic TürkTorrent re-login** — Cloudflare Turnstile is solved by FlareSolverr (≥ 3.5); no manual captcha needed
+- 📱 **Tailscale-safe Telegram fallback** — if the automatic login fails, one pinned message with LAN/external links starts a new attempt
 - 🎬 **Quality prioritization** — 2160p > 1080p > 720p > SD, H.265 bonus
 - ✏️ **Title rewrite** — rewrites torrent titles in XML so Radarr/Sonarr can match Turkish titles
 - 📨 **Telegram notifications** — for automatic BoxSet downloads
 - 🌐 **Web GUI** — Dashboard, Config, Search tester, Mappings, Logs — with 🇩🇪 🇺🇸 🇹🇷 language switcher
-- 💾 **Backup & Restore** — export/import full config as JSON via the GUI
-- 🔒 **GUI Auth** — optional Basic Auth protection for the web interface
+- 💾 **Backup & Restore** — secret-free backup by default; full backup only after re-entering the GUI password
+- 🔒 **GUI Auth** — hashed password, random per-install session key, login rate limiting, secrets masked in the GUI
 - 🎵 **Header music** — optional background music in the GUI
 - 🐳 **Docker-ready** — runs as a container on any NAS or server
 - 🇹🇷 **Optimized for TürkTorrent** — built and tested against [turktorrent.us](https://turktorrent.us)
@@ -189,6 +190,19 @@ All settings can be configured via:
 | `ARR_INDEXER_AUTO_HEAL` | Re-test this bridge's ARR indexers after verified tracker recovery | `true` |
 | `ARR_INDEXER_HEAL_INTERVAL_MINUTES` | Self-healing check interval (minimum 5 minutes) | `15` |
 | `BRIDGE_EXTERNAL_URL` | Optional URL reachable externally; when set, Telegram sends both automatic LAN and external links | `https://nas.example.ts.net` |
+| `TAB_SECRET_KEY` | Optional key for signing GUI sessions (≥ 16 chars, e.g. `openssl rand -hex 32`). If unset, a random key is created once and stored in `/config/.gui_secret_key` | |
+| `TAB_COOKIE_SECURE` | Set to `true` if the GUI is only served via HTTPS (reverse proxy) | `false` |
+
+---
+
+## Security
+
+- **Never expose port 9696 directly to the internet** (no router port forward). Use your LAN, Tailscale/WireGuard or a reverse proxy with its own authentication.
+- Versions before December 2026 fell back to a session key that was published in this repository whenever `TAB_SECRET_KEY` was unset. Anyone reaching the port could forge a GUI login and read all API keys and passwords. **Update, and if the port was ever reachable from outside, rotate your Sonarr/Radarr/Jackett API keys, qBittorrent and TürkTorrent passwords and the Telegram bot token.**
+- The leaked default key is rejected even if it is still set as `TAB_SECRET_KEY`. Existing GUI logins become invalid once after the update – just sign in again.
+- The GUI never receives API keys, passwords, the bot token or tracker cookies in clear text (they are shown as `••••••••`; leaving the placeholder unchanged keeps the stored value).
+- A plain-text GUI password from older versions is converted to a hash automatically on start.
+- Mount `/config` as a volume – it contains `bridge_config.json` and `.gui_secret_key`.
 
 ---
 
@@ -233,6 +247,16 @@ When Sonarr finds no results for a season, the bridge automatically searches for
 ## TürkTorrent Setup
 
 This bridge is specifically optimized for **[TürkTorrent](https://turktorrent.us)** — the largest Turkish torrent tracker. Add TürkTorrent to Jackett, then use the Jackett Torznab URL as your `UPSTREAM_TORZNAB_URL`. The bridge handles all title mismatches automatically.
+
+### Automatic cookie renewal (Cloudflare Turnstile)
+
+TürkTorrent's login form now uses **Cloudflare Turnstile** instead of hCaptcha. Turnstile tokens are bound to the tracker's domain, so they cannot be solved on a page served by the bridge (older versions showed *"hCaptcha could not initialize due to config issue"*). Instead the bridge lets **FlareSolverr ≥ 3.5** solve Turnstile inside its own browser and logs in automatically:
+
+1. Enter TürkTorrent username/password, the FlareSolverr URL and the Jackett admin password in the GUI.
+2. Enable *automatic cookie renewal*. When the session expires (or Jackett reports a login error), the bridge logs in by itself and pushes the new cookie into Jackett. Automatic attempts are limited to one every two hours.
+3. Only if that fails you get a single pinned Telegram message; its link starts exactly one new attempt and the page shows the result.
+
+If TürkTorrent ever switches back to hCaptcha, the manual Telegram captcha page is still used for that case.
 
 ---
 

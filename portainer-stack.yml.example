@@ -38,6 +38,15 @@ services:
       BRIDGE_PORT: "9696"
       CACHE_TTL_SECONDS: "300"
       LOG_LEVEL: "INFO"
+
+      # Optional: GUI-Sitzungsschlüssel (openssl rand -hex 32). Ohne Wert wird
+      # einmalig ein Zufallsschlüssel in /config/.gui_secret_key angelegt.
+      # TAB_SECRET_KEY: ""
+
+    # Config + Sitzungsschlüssel dauerhaft speichern.
+    # Port 9696 NIE per Router-Portfreigabe ins Internet stellen.
+    volumes:
+      - /pfad/zu/turk-arr-bridge/config:/config
     
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9696/health"]
