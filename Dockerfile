@@ -34,5 +34,6 @@ CMD ["gunicorn", \
      "--threads", "4", \
      "--timeout", "120", \
      "--access-logfile", "-", \
+     "--access-logformat", "%(h)s %(t)s \"%(m)s %(U)s %(H)s\" %(s)s %(b)s \"%(a)s\"", \
      "--error-logfile", "-", \
      "bridge:app"]

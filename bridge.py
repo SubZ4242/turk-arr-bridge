@@ -12,6 +12,7 @@ Sie fängt Suchanfragen ab, übersetzt den Titel in den türkischen Originaltite
 
 import os
 import re
+import sys
 import time
 import logging
 import hashlib
@@ -37,6 +38,52 @@ try:
     load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 except ImportError:
     pass  # python-dotenv nicht installiert – Env-Vars müssen anderweitig gesetzt sein
+
+# ============================================================
+# Log-Schwärzung: API-Keys/Tokens nie im Klartext ausgeben
+# ============================================================
+
+# Fehlermeldungen von requests enthalten die komplette URL samt Query-String
+# (z.B. ".../api/v3/series?apikey=..."). Alles, was die Bridge auf
+# stdout/stderr oder ins GUI-Log schreibt, läuft deshalb durch diese Funktion.
+_SECRET_PARAM_RE = re.compile(
+    r"(?i)\b((?:jackett_)?api_?key|passkey|access_token|token|password|passwd|stkey)"
+    r"(=|%3D)([^&\s'\"<>)\]]+)"
+)
+
+
+def _redact_secrets(text) -> str:
+    return _SECRET_PARAM_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", str(text))
+
+
+class _RedactingStream:
+    """Hüllt stdout/stderr ein und schwärzt Schlüssel in jeder Ausgabe."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data):
+        return self._stream.write(_redact_secrets(data) if isinstance(data, str) else data)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+class _RedactingLogFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            record.msg = _redact_secrets(record.getMessage())
+            record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+if not isinstance(sys.stdout, _RedactingStream):
+    sys.stdout = _RedactingStream(sys.stdout)
+if not isinstance(sys.stderr, _RedactingStream):
+    sys.stderr = _RedactingStream(sys.stderr)
+
 
 # ============================================================
 # Konfiguration – Persistent (JSON-Datei) + Umgebungsvariablen
@@ -83,6 +130,8 @@ _DEFAULT_CONFIG = {
     "flaresolverr_url": "",
     "arr_indexer_auto_heal": True,
     "arr_indexer_heal_interval_minutes": 15,
+    # Eigener Schlüssel für die Torznab-API der Bridge (Sonarr/Radarr).
+    "bridge_api_key": "",
 }
 
 
@@ -105,6 +154,7 @@ def _load_config() -> dict:
         "TELEGRAM_CHAT_ID": "telegram_chat_id",
         "BRIDGE_PORT": "bridge_port", "CACHE_TTL_SECONDS": "cache_ttl_seconds",
         "BRIDGE_EXTERNAL_URL": "bridge_external_url",
+        "BRIDGE_API_KEY": "bridge_api_key",
         "LOG_LEVEL": "log_level",
         "ARR_INDEXER_AUTO_HEAL": "arr_indexer_auto_heal",
         "ARR_INDEXER_HEAL_INTERVAL_MINUTES": "arr_indexer_heal_interval_minutes",
@@ -209,6 +259,19 @@ _TURKTORRENT_VOLATILE_COOKIE_NAMES = {
     "cf_clearance", "__cf_bm", "cf_chl_2", "cf_chl_prog",
     "phpsessid", "session", "sessionid", "ci_session",
 }
+
+
+def _secret_len(value) -> str:
+    """Beschreibt einen geheimen Wert nur über seine Länge (nie den Inhalt loggen)."""
+    return f"<{len(str(value or ''))} Zeichen>"
+
+
+def _describe_set_cookie(header: str) -> str:
+    """Set-Cookie-Header ohne Wert: Name, Wertlänge und Attribute (Domain, Ablauf...)."""
+    first, _, attrs = str(header or "").partition(";")
+    name, _, value = first.partition("=")
+    attrs = attrs.strip()
+    return f"{name.strip()}={_secret_len(value.strip())}" + (f"; {attrs[:100]}" if attrs else "")
 
 
 def _extract_hcaptcha_sitekey(page_html: str) -> str:
@@ -391,7 +454,7 @@ def _request_manual_captcha(site_url: str, timeout_minutes: int = 10,
 
         if resolved and _pending_captcha_token:
             token = _pending_captcha_token
-            print(f"[CAPTCHA] ✅ Token erhalten! ({token[:30]}...)")
+            print(f"[CAPTCHA] ✅ Token erhalten! ({_secret_len(token)})")
             _delete_captcha_telegram_alert(captcha_message_id)
             return {"ok": True, "token": token, "error": ""}
         else:
@@ -493,12 +556,12 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
             _cleanup_flaresolverr_session(fs_api, session_id)
             return {"ok": False, "cookie": "", "user_agent": "", "error": "FlareSolverr hat kein cf_clearance Cookie geliefert"}
 
-        print(f"[COOKIE] cf_clearance erhalten: {cf_clearance[:30]}...")
+        print(f"[COOKIE] cf_clearance erhalten ({_secret_len(cf_clearance)})")
 
         # stKey aus der Seite extrahieren (CSRF-Token, benötigt für Login)
         stkey_match = re.search(r'stKey:\s*"([^"]+)"', page_html)
         stkey_from_flare = stkey_match.group(1) if stkey_match else ""
-        print(f"[COOKIE] stKey aus FlareSolverr-Seite: {stkey_from_flare}")
+        print(f"[COOKIE] stKey aus FlareSolverr-Seite: {_secret_len(stkey_from_flare)}")
 
         # Die FlareSolverr-Session bleibt offen: Für Turnstile löst derselbe
         # Browser (gleiche IP, gleiches cf_clearance) gleich das Captcha.
@@ -527,7 +590,7 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
             stkey_match2 = re.search(r'stKey:\s*"([^"]+)"', resp_get.text)
             if stkey_match2:
                 stkey = stkey_match2.group(1)
-                print(f"[COOKIE] Frischer stKey: {stkey}")
+                print(f"[COOKIE] Frischer stKey: {_secret_len(stkey)}")
             else:
                 print("[COOKIE] WARNUNG: Kein stKey im HTML gefunden, verwende FlareSolverr-stKey")
                 stkey = stkey_from_flare
@@ -544,7 +607,7 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         captcha_kind = captcha_info["kind"]
         print(f"[COOKIE] Captcha-Typ auf der Login-Seite: {captcha_kind or 'keins erkannt'}")
         if captcha_token:
-            print(f"[COOKIE] Schritt 2: Captcha-Token direkt übergeben ({captcha_token[:20]}...)")
+            print(f"[COOKIE] Schritt 2: Captcha-Token direkt übergeben ({_secret_len(captcha_token)})")
             captcha_result = {"ok": True, "token": captcha_token, "error": ""}
         elif captcha_kind == "turnstile":
             print("[COOKIE] Schritt 2: Cloudflare Turnstile automatisch via FlareSolverr lösen...")
@@ -552,7 +615,7 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
                 fs_api, session_id, site_url.rstrip("/") + "/"
             )
             if captcha_result["ok"]:
-                print(f"[COOKIE] ✅ Turnstile-Token erhalten ({captcha_result['token'][:20]}...)")
+                print(f"[COOKIE] ✅ Turnstile-Token erhalten ({_secret_len(captcha_result['token'])})")
         elif captcha_kind == "hcaptcha" or 'security_enable_captcha: "1"' in page_html:
             if not allow_manual_captcha:
                 captcha_result = {
@@ -610,7 +673,7 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         set_cookie_headers = resp_login.raw.headers.getlist("Set-Cookie")
         print(f"[COOKIE] POST Set-Cookie Headers ({len(set_cookie_headers)}):")
         for sc in set_cookie_headers[:10]:
-            print(f"[COOKIE]   {sc[:120]}")
+            print(f"[COOKIE]   {_describe_set_cookie(sc)}")
 
         # AJAX-Response analysieren
         ajax_response = resp_login.text
@@ -639,7 +702,7 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         if home_cookies:
             print(f"[COOKIE] Homepage Set-Cookie ({len(home_cookies)}):")
             for sc in home_cookies[:10]:
-                print(f"[COOKIE]   {sc[:120]}")
+                print(f"[COOKIE]   {_describe_set_cookie(sc)}")
 
         # Alle Cookies aus der HTTP-Session sammeln
         session_cookies = dict(http_session.cookies)
@@ -653,7 +716,7 @@ def _turktorrent_login_once(username: str, password: str, site_url: str,
         _tsue_membername = _member_name_match.group(1) if _member_name_match else "?"
         _tsue_stkey = _stkey_match.group(1) if _stkey_match else "?"
         print(f"[COOKIE] TSUE memberid={_tsue_memberid}, membername={_tsue_membername}")
-        print(f"[COOKIE] TSUE stKey={_tsue_stkey[:50]}...")
+        print(f"[COOKIE] TSUE stKey={_secret_len(_tsue_stkey)}")
 
         # Alle Cookies zusammenführen (FlareSolverr cf_clearance + Session-Cookies)
         all_cookies = {}
@@ -1664,6 +1727,8 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S"
 )
 logger = logging.getLogger("TurkARRBridge")
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_RedactingLogFilter())
 
 # ============================================================
 # ARR Indexer Self-Healing
@@ -2868,6 +2933,53 @@ def ensure_title_cache():
     refresh_title_cache(title_cache)
 
 
+def _ensure_bridge_api_key() -> str:
+    """Liefert den Torznab-API-Key der Bridge und legt ihn einmalig an.
+
+    Ohne diesen Schlüssel wäre die Torznab-API für jeden im Netz offen und
+    würde Tracker-Suchen samt Jackett-Downloadlinks herausgeben.
+    """
+    key = str(_config.get("bridge_api_key") or "").strip()
+    if len(key) >= 16:
+        return key
+    key = secrets.token_hex(16)
+    _config["bridge_api_key"] = key
+    try:
+        saved = {}
+        if os.path.exists(CONFIG_FILE):
+            with open(CONFIG_FILE, "r") as fh:
+                saved = json.load(fh)
+        saved["bridge_api_key"] = key
+        _save_config(saved)
+        print("[SECURITY] 🔑 Neuer Bridge-API-Key erzeugt – in Sonarr/Radarr "
+              "beim Torznab-Indexer als API Key eintragen")
+    except Exception as exc:
+        print(f"[SECURITY] ⚠️ Bridge-API-Key konnte nicht gespeichert werden ({exc})")
+    return key
+
+
+BRIDGE_API_KEY = _ensure_bridge_api_key()
+
+
+def _api_request_authorized() -> bool:
+    """Torznab-/Debug-Zugriff nur mit Bridge-API-Key oder eingeloggter GUI-Sitzung."""
+    if session.get("gui_authenticated"):
+        return True
+    supplied = (request.args.get("apikey") or request.headers.get("X-Api-Key") or "").strip()
+    expected = str(_config.get("bridge_api_key") or BRIDGE_API_KEY)
+    return bool(supplied) and hmac.compare_digest(supplied.encode(), expected.encode())
+
+
+def _unauthorized_torznab() -> Response:
+    """Torznab-konforme Fehlermeldung, die Sonarr/Radarr als falschen Key erkennen."""
+    return Response(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<error code="100" description="Invalid API Key" />',
+        status=401,
+        content_type="application/xml",
+    )
+
+
 @app.route("/", methods=["GET"])
 def root_redirect():
     """Root → GUI wenn Browser, sonst Torznab."""
@@ -2890,6 +3002,8 @@ def torznab_proxy():
     Fängt Suchanfragen ab, erweitert sie um türkische Titel-Varianten,
     führt mehrere Suchen durch und merged die Ergebnisse.
     """
+    if not _api_request_authorized():
+        return _unauthorized_torznab()
     params = dict(request.args)
     t = params.get("t", "")
     query = params.get("q", "")
@@ -3471,6 +3585,8 @@ def health():
 @app.route("/mappings", methods=["GET"])
 def show_mappings():
     """Zeigt alle bekannten Titel-Mappings an (Debug-Endpoint)."""
+    if not _api_request_authorized():
+        return _unauthorized_torznab()
     refresh_title_cache(title_cache)
     mappings = {}
     for key, entry in title_cache._cache.items():
@@ -3484,6 +3600,8 @@ def show_mappings():
 @app.route("/test/<path:query>", methods=["GET"])
 def test_search(query: str):
     """Test-Endpoint: Zeigt, welche Titel für eine Suchanfrage verwendet werden und was gefunden wird."""
+    if not _api_request_authorized():
+        return _unauthorized_torznab()
     refresh_title_cache(title_cache)
     titles = title_cache.get_search_titles(query)
 
@@ -4948,6 +5066,7 @@ class _GUILogHandler(logging.Handler):
 
 _gui_handler = _GUILogHandler()
 _gui_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+_gui_handler.addFilter(_RedactingLogFilter())
 logging.getLogger().addHandler(_gui_handler)
 
 _start_time = datetime.now()
@@ -5106,7 +5225,7 @@ app.config.update(
 _SECRET_CONFIG_KEYS = (
     "sonarr_api_key", "radarr_api_key", "jackett_api_key",
     "jackett_admin_password", "qbit_pass", "telegram_bot_token",
-    "turktorrent_password", "turktorrent_current_cookie",
+    "turktorrent_password", "turktorrent_current_cookie", "bridge_api_key",
 )
 _SECRET_MASK = "••••••••"
 # Werte, die Restore/Config-Speichern nie verändern darf.
@@ -6400,7 +6519,7 @@ def captcha_callback():
 
     _pending_captcha_token = token
     _pending_captcha_event.set()
-    print(f"[CAPTCHA] ✅ Manueller Token empfangen: {token[:30]}...")
+    print(f"[CAPTCHA] ✅ Manueller Token empfangen ({_secret_len(token)})")
     return jsonify({"ok": True, "message": "Token empfangen – Login wird durchgeführt"})
 
 

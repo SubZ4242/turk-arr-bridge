@@ -212,5 +212,75 @@ class GuiSecurityTests(unittest.TestCase):
         self.assertNotIn("tt-pass", str(data))
 
 
+class TorznabAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = dict(bridge._config)
+        bridge._config["bridge_api_key"] = "bridge-test-key-1234567890"
+        self.client = bridge.app.test_client()
+        self.upstream = Mock(content=b"<caps/>", headers={"Content-Type": "application/xml"})
+
+    def tearDown(self):
+        bridge._config.clear()
+        bridge._config.update(self.saved)
+
+    def test_torznab_without_key_is_rejected(self):
+        for path in ("/torznab/api?t=caps", "/api?t=caps", "/mappings", "/test/Deneme"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 401, path)
+            self.assertIn(b'code="100"', response.data)
+
+    def test_torznab_with_wrong_key_is_rejected(self):
+        response = self.client.get("/torznab/api?t=caps&apikey=wrong")
+        self.assertEqual(response.status_code, 401)
+
+    def test_torznab_with_key_reaches_upstream(self):
+        with patch.object(bridge.requests, "get", return_value=self.upstream) as get:
+            response = self.client.get("/torznab/api?t=caps&apikey=bridge-test-key-1234567890")
+        self.assertEqual(response.status_code, 200)
+        # Upstream bekommt den Jackett-Key, nie den Bridge-Key.
+        self.assertNotEqual(get.call_args.kwargs["params"]["apikey"], "bridge-test-key-1234567890")
+
+    def test_torznab_accepts_key_header(self):
+        with patch.object(bridge.requests, "get", return_value=self.upstream):
+            response = self.client.get(
+                "/torznab/api?t=caps", headers={"X-Api-Key": "bridge-test-key-1234567890"}
+            )
+        self.assertEqual(response.status_code, 200)
+
+    def test_bridge_key_is_masked_in_gui_config(self):
+        self.assertEqual(
+            bridge._mask_config({"bridge_api_key": "secret-value"})["bridge_api_key"],
+            bridge._SECRET_MASK,
+        )
+
+
+class LogRedactionTests(unittest.TestCase):
+    def test_set_cookie_header_is_logged_without_value(self):
+        header = "tsue_member=MV81MzIwOF9zZWNyZXQ%3D; expires=Thu, 01 Jan 2027 00:00:00 GMT; path=/"
+        described = bridge._describe_set_cookie(header)
+        self.assertNotIn("MV81MzIwOF9zZWNyZXQ", described)
+        self.assertTrue(described.startswith("tsue_member=<"))
+        self.assertIn("path=/", described)
+
+    def test_request_errors_are_redacted(self):
+        msg = ("HTTPConnectionPool(host='sonarr', port=80): Max retries exceeded with url: "
+               "/api/v3/series?apikey=abc123def456&term=x (jackett_apikey=zzz999)")
+        redacted = bridge._redact_secrets(msg)
+        self.assertNotIn("abc123def456", redacted)
+        self.assertNotIn("zzz999", redacted)
+        self.assertIn("apikey=***", redacted)
+        self.assertIn("term=x", redacted)
+
+    def test_log_filter_redacts_formatted_args(self):
+        import logging
+        record = logging.LogRecord("t", logging.ERROR, __file__, 1, "Fehler: %s", ("url?api_key=SECRET1",), None)
+        bridge._RedactingLogFilter().filter(record)
+        self.assertNotIn("SECRET1", record.getMessage())
+
+    def test_secret_len_only_reveals_length(self):
+        self.assertEqual(bridge._secret_len("abcdef"), "<6 Zeichen>")
+        self.assertEqual(bridge._secret_len(None), "<0 Zeichen>")
+
+
 if __name__ == "__main__":
     unittest.main()

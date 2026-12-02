@@ -159,7 +159,13 @@ In Sonarr/Radarr → Settings → Indexers → edit your Torznab indexer:
 | Setting | Before | After |
 |---|---|---|
 | URL | `http://your-nas:9117/api/v2.0/indexers/.../torznab/` | `http://your-nas:9696/torznab` |
-| API Key | *(unchanged)* | *(unchanged)* |
+| API Key | Jackett API key | **Bridge API key** (see below) |
+
+The Torznab API of the bridge only answers requests that carry the bridge's own API key
+(`apikey=` parameter or `X-Api-Key` header). On first start the bridge generates a random key
+and stores it as `bridge_api_key` in `/config/bridge_config.json`; you can also set it via
+`BRIDGE_API_KEY`. Requests without a valid key get `401 Invalid API Key`. `/mappings` and
+`/test/...` are protected the same way (or by a logged-in GUI session).
 
 ---
 
@@ -179,6 +185,7 @@ All settings can be configured via:
 | `JACKETT_URL` | Jackett address | `http://nas:9117` |
 | `JACKETT_API_KEY` | Jackett API key | |
 | `UPSTREAM_TORZNAB_URL` | Full Torznab URL of your indexer | |
+| `BRIDGE_API_KEY` | API key Sonarr/Radarr must send to the bridge (auto-generated if empty) | |
 | `QBIT_URL` | qBittorrent address | `http://nas:8080` |
 | `QBIT_USER` | qBittorrent username | |
 | `QBIT_PASS` | qBittorrent password | |
