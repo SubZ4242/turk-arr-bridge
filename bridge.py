@@ -2056,6 +2056,177 @@ def release_episode_for_season(title: str, season: int) -> Optional[int]:
     return None
 
 
+# Tuerkische Tracker nummerieren Folgen oft fortlaufend ("95.Bölüm",
+# "Bolum 71", "95.BLM") statt mit SxxEyy. Sonarr kann solche Releases nicht
+# zuordnen. Die Bridge rechnet sie ueber Sonarrs Episodenliste um.
+BOLUM_PATTERNS = (
+    re.compile(r'(?<![\d.])(\d{1,4})\s*\.?\s*(?:b[\u00f6o]l[\u00fcu]m|blm)\b', re.I),
+    re.compile(r'\b(?:b[\u00f6o]l[\u00fcu]m|blm|bl)\s*\.?\s*(\d{1,4})\b', re.I),
+)
+RELEASE_DATE_RE = re.compile(r'\b(20\d{2}|19\d{2})[.\-_ ](\d{2})[.\-_ ](\d{2})\b')
+SEASON_HINT_RE = re.compile(
+    r'\bS(\d{1,2})\b(?!\s*E\d)|\bSezon\s*0?(\d{1,2})\b|\b(\d{1,2})\s*\.\s*Sezon\b', re.I)
+
+_episode_map_cache: dict[int, tuple[float, dict]] = {}
+_episode_map_lock = threading.Lock()
+EPISODE_MAP_TTL = 1800
+
+
+def _build_episode_map(episodes: list[dict]) -> dict:
+    """Baut Nachschlagetabellen: fortlaufende Nummer, Datum, (Staffel, Folge)."""
+    regular = sorted(
+        (e for e in episodes if int(e.get("seasonNumber") or 0) > 0),
+        key=lambda e: (int(e["seasonNumber"]), int(e["episodeNumber"])),
+    )
+    by_absolute: dict[int, tuple[int, int]] = {}
+    for index, ep in enumerate(regular, start=1):
+        pair = (int(ep["seasonNumber"]), int(ep["episodeNumber"]))
+        by_absolute[index] = pair
+        absolute = ep.get("absoluteEpisodeNumber")
+        if absolute:
+            by_absolute.setdefault(int(absolute), pair)
+    by_date: dict[str, tuple[int, int]] = {}
+    for ep in regular:
+        air = str(ep.get("airDate") or "")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", air):
+            by_date.setdefault(air, (int(ep["seasonNumber"]), int(ep["episodeNumber"])))
+    seasons = {}
+    for ep in regular:
+        seasons.setdefault(int(ep["seasonNumber"]), set()).add(int(ep["episodeNumber"]))
+    return {"absolute": by_absolute, "date": by_date, "seasons": seasons}
+
+
+def get_episode_map(series_id: Optional[int]) -> Optional[dict]:
+    """Episodenliste einer Sonarr-Serie (zwischengespeichert)."""
+    if not series_id or not SONARR_URL or not SONARR_API_KEY:
+        return None
+    now = time.time()
+    with _episode_map_lock:
+        cached = _episode_map_cache.get(int(series_id))
+        if cached and now - cached[0] < EPISODE_MAP_TTL:
+            return cached[1]
+    try:
+        resp = requests.get(
+            f"{SONARR_URL}/api/v3/episode",
+            params={"seriesId": int(series_id)},
+            headers={"X-Api-Key": SONARR_API_KEY},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        episode_map = _build_episode_map(resp.json())
+    except Exception as exc:
+        logger.warning(f"[BOLUM] Episodenliste fuer Serie {series_id} nicht ladbar: {exc}")
+        return None
+    with _episode_map_lock:
+        _episode_map_cache[int(series_id)] = (now, episode_map)
+    return episode_map
+
+
+def _bolum_follows_series_title(title: str, series_titles: list[str]) -> bool:
+    """Prueft, dass nach dem Serientitel direkt die Folgenangabe kommt.
+
+    Verhindert, dass Ableger ("Kurtlar Vadisi Pusu 12. Bölüm") als Folge der
+    Hauptserie ("Kurtlar Vadisi") gezaehlt werden.
+    """
+    def _words(value: str) -> list[str]:
+        return re.sub(r'[^a-z0-9]+', ' ', strip_turkish_chars(value or '').lower()).split()
+
+    release = _words(title)
+    for series_title in series_titles:
+        wanted = _words(re.sub(r'\s*\(?(19|20)\d{2}\)?\s*$', '', series_title or ''))
+        if not wanted or release[:len(wanted)] != wanted:
+            continue
+        rest = release[len(wanted):]
+        # Optional davor: Jahr, "Sezon N", "N Sezon"
+        while rest:
+            if re.fullmatch(r'(19|20)\d{2}', rest[0]) and not (len(rest) > 1 and rest[1] in ('bolum', 'blm')):
+                rest = rest[1:]
+            elif rest[0] == 'sezon' and len(rest) > 1 and rest[1].isdigit():
+                rest = rest[2:]
+            elif rest[0].isdigit() and len(rest) > 1 and rest[1] == 'sezon':
+                rest = rest[2:]
+            else:
+                break
+        if rest and (rest[0].isdigit() or rest[0] in ('bolum', 'blm', 'bl')):
+            return True
+    return False
+
+
+def resolve_bolum_episode(title: str, episode_map: Optional[dict],
+                          series_titles: Optional[list[str]] = None) -> Optional[tuple[int, int]]:
+    """Ordnet ein "N. Bölüm"-Release einer Sonarr-Folge (Staffel, Folge) zu."""
+    if not episode_map or re.search(r'\bS\d{1,2}\s*E\d{1,3}\b', title, re.I):
+        return None
+    if series_titles is not None and not _bolum_follows_series_title(title, series_titles):
+        return None
+    number = None
+    for pattern in BOLUM_PATTERNS:
+        match = pattern.search(title)
+        if match:
+            number = int(match.group(1))
+            break
+    if number is None:
+        return None
+
+    # 1. Ausstrahlungsdatum ist am eindeutigsten.
+    date_match = RELEASE_DATE_RE.search(title)
+    if date_match:
+        air = f"{date_match.group(1)}-{date_match.group(2)}-{date_match.group(3)}"
+        if air in episode_map["date"]:
+            return episode_map["date"][air]
+
+    # 2. Explizite Staffel + Folge innerhalb der Staffel ("2. Sezon 5. Bölüm").
+    season_match = SEASON_HINT_RE.search(title)
+    if season_match:
+        season = int(next(g for g in season_match.groups() if g))
+        if number in episode_map["seasons"].get(season, set()):
+            return (season, number)
+
+    # 3. Fortlaufende Nummer ueber alle Staffeln.
+    return episode_map["absolute"].get(number)
+
+
+def rewrite_bolum_title(title: str, episode: tuple[int, int]) -> str:
+    """Ersetzt die Bölüm-Angabe durch SxxEyy, Rest des Titels bleibt erhalten."""
+    marker = f"S{episode[0]:02d}E{episode[1]:02d}"
+    for pattern in BOLUM_PATTERNS:
+        if pattern.search(title):
+            new_title = pattern.sub(marker, title, count=1)
+            # Eine zusaetzliche Staffelangabe wuerde Sonarr verwirren.
+            new_title = re.sub(r'\bSezon\s*0?\d{1,2}\b|\b\d{1,2}\s*\.\s*Sezon\b', '', new_title, flags=re.I)
+            return re.sub(r'\s{2,}', ' ', new_title).strip()
+    return title
+
+
+def align_movie_release_years(xml: bytes, query: str, search_titles: list[str]) -> bytes:
+    """Gleicht um genau ein Jahr abweichende Release-Jahre an das Radarr-Jahr an.
+
+    Releases tragen oft das Produktions- statt das Kinojahr (1975 vs. 1976),
+    Radarr lehnt sie dann ab, obwohl es der richtige Film ist.
+    """
+    q_year = re.search(r'\b((?:19|20)\d{2})$', (query or '').strip())
+    if not q_year:
+        return xml
+    wanted_year = int(q_year.group(1))
+    try:
+        tree = etree.fromstring(xml)
+    except Exception:
+        return xml
+    adjusted = 0
+    for item in tree.findall(".//item"):
+        t_el = item.find("title")
+        if t_el is None or not t_el.text or not release_matches_search(t_el.text, search_titles):
+            continue
+        rel_year = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', t_el.text)
+        if rel_year and abs(int(rel_year.group(1)) - wanted_year) == 1:
+            t_el.text = t_el.text[:rel_year.start(1)] + str(wanted_year) + t_el.text[rel_year.end(1):]
+            adjusted += 1
+    if not adjusted:
+        return xml
+    logger.info(f"[YEAR] {adjusted} Release-Jahr(e) fuer '{query}' auf {wanted_year} angeglichen")
+    return etree.tostring(tree, xml_declaration=True, encoding="UTF-8")
+
+
 # ============================================================
 # Titel-Mapping Cache
 # ============================================================
@@ -2070,13 +2241,14 @@ class TitleCache:
         self.ttl = ttl_seconds
         self._cache: dict = {}  # normalized_title → {titles: [...], updated: datetime}
         self._tvdb_titles: dict[str, str] = {}  # TVDB-ID → Sonarr-Haupttitel
+        self._series_ids: dict[str, int] = {}  # normalisierter Alias → Sonarr-Serien-ID
         self._last_refresh: Optional[datetime] = None
 
     def _cache_key(self, title: str) -> str:
         return normalize_for_search(title)
 
     def add_mapping(self, international_title: str, alternate_titles: list[str],
-                    original_title: str = "", tvdb_id=None):
+                    original_title: str = "", tvdb_id=None, series_id=None):
         """Fügt ein Titel-Mapping hinzu."""
         key = self._cache_key(international_title)
         all_titles = set()
@@ -2166,6 +2338,20 @@ class TitleCache:
 
         if tvdb_id:
             self._tvdb_titles[str(tvdb_id)] = international_title
+
+        if series_id:
+            for title in all_titles:
+                alias_key = self._cache_key(title)
+                if alias_key:
+                    self._series_ids.setdefault(alias_key, int(series_id))
+
+    def series_id_for(self, query: str) -> Optional[int]:
+        """Sonarr-Serien-ID zu einem Suchbegriff (mit oder ohne Jahreszahl)."""
+        key = self._cache_key(query)
+        if key in self._series_ids:
+            return self._series_ids[key]
+        key_no_year = re.sub(r'\s*\d{4}$', '', key).strip()
+        return self._series_ids.get(key_no_year)
 
     def title_for_tvdb_id(self, tvdb_id) -> str:
         """Liefert den Sonarr-Titel zu einer Torznab-TVDB-ID."""
@@ -2410,7 +2596,8 @@ def refresh_title_cache(cache: TitleCache):
         alts.extend(sorted(wikidata_titles.get(s.get("imdbId", ""), set())))
         original = s.get("originalTitle", "") or ""
         if title:
-            cache.add_mapping(title, alts, original, tvdb_id=s.get("tvdbId"))
+            cache.add_mapping(title, alts, original, tvdb_id=s.get("tvdbId"),
+                              series_id=s.get("id"))
 
     # Radarr Filme
     movies = fetch_radarr_movies(RADARR_URL, RADARR_API_KEY)
@@ -3221,6 +3408,9 @@ def torznab_proxy():
                 except Exception:
                     pass
 
+                series_id = title_cache.series_id_for(query)
+                episode_map = get_episode_map(series_id)
+                bolum_converted = 0
                 season_packs = []   # Sonarr-kompatibel (einzelne Staffel)
                 season_episodes = []  # Einzelne Folgen der angefragten Staffel
                 multi_boxsets = []  # Sonarr-inkompatibel (Multi-Season)
@@ -3257,6 +3447,14 @@ def torznab_proxy():
                         existing_guids.add(guid_text)
                         continue
 
+                    # "95.Bölüm"-Releases auf Sonarrs Staffel/Folge umrechnen.
+                    bolum_ep = resolve_bolum_episode(title_el, episode_map, unique_titles)
+                    if bolum_ep is not None:
+                        new_title = rewrite_bolum_title(title_el, bolum_ep)
+                        item.find("title").text = new_title
+                        title_el = new_title
+                        bolum_converted += 1
+
                     # Einzelfolgen aus der breiten/JSON-Suche ebenfalls an
                     # Sonarr geben. Bei Episodensuchen nur die angefragte Folge,
                     # bei Staffelsuchen alle Folgen dieser Staffel.
@@ -3273,6 +3471,8 @@ def torznab_proxy():
                         season_packs.append(item)
                         existing_guids.add(guid_text)
 
+                if bolum_converted:
+                    logger.info(f"[BOLUM] {bolum_converted} Bölüm-Release(s) fuer '{query}' in SxxEyy umgerechnet")
                 logger.info(
                     f"[BOXSET] Gefunden: {len(season_episodes)} Episode(n), "
                     f"{len(season_packs)} Season-Pack(s), "
@@ -3389,6 +3589,34 @@ def torznab_proxy():
 
             except Exception as e:
                 logger.error(f"[BOXSET] Parse-Fehler: {e}")
+
+    # ── Bölüm-Umrechnung fuer alle Serien-Ergebnisse ──────────────────────
+    # Auch Treffer aus der ersten (staffelgefilterten) Suche koennen nur
+    # "N. Bölüm" tragen. Sonarr braucht SxxEyy, sonst wird alles verworfen.
+    if is_tvsearch and t == "tvsearch":
+        try:
+            series_id = title_cache.series_id_for(query)
+            episode_map = get_episode_map(series_id) if series_id else None
+            if episode_map:
+                bolum_tree = etree.fromstring(merged)
+                converted = 0
+                for item in bolum_tree.findall(".//item"):
+                    t_el = item.find("title")
+                    if t_el is None or not t_el.text:
+                        continue
+                    episode = resolve_bolum_episode(t_el.text, episode_map, unique_titles)
+                    if episode is not None:
+                        t_el.text = rewrite_bolum_title(t_el.text, episode)
+                        converted += 1
+                if converted:
+                    merged = etree.tostring(bolum_tree, xml_declaration=True, encoding="UTF-8")
+                    logger.info(f"[BOLUM] {converted} Ergebnis(se) fuer '{query}' in SxxEyy umgerechnet")
+        except Exception as e:
+            logger.error(f"[BOLUM] Umrechnung fehlgeschlagen: {e}")
+
+    # ── Filmjahr ±1 an Radarr angleichen (vor dem Titel-Rewrite) ────────────
+    if t in ("movie", "search") and not season_param:
+        merged = align_movie_release_years(merged, query, unique_titles)
 
     # ── Title-Rewrite: türkische Titel → internationaler Suchbegriff ──────────
     # Radarr/Sonarr matchen Releases am Titel. Wenn der Torrent-Titel türkisch ist

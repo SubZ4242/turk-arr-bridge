@@ -247,6 +247,19 @@ class TorznabAuthTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
 
+    def test_movie_year_off_by_one_is_aligned(self):
+        xml = (b'<?xml version="1.0" encoding="UTF-8"?><rss><channel>'
+               b'<item><title>Hababam Sinifi Sinifta Kaldi 1975 2160p WEB-DL</title><guid>a</guid></item>'
+               b'<item><title>Hababam Sinifi Sinifta Kaldi 1980 1080p</title><guid>b</guid></item>'
+               b'<item><title>Baska Film 1975 1080p</title><guid>c</guid></item>'
+               b'</channel></rss>')
+        out = bridge.align_movie_release_years(
+            xml, "Hababam Sinifi Sinifta Kaldi 1976", ["Hababam Sinifi Sinifta Kaldi"]).decode()
+        self.assertIn("Sinifta Kaldi 1976 2160p", out)
+        self.assertIn("Sinifta Kaldi 1980 1080p", out)  # mehr als 1 Jahr: unveraendert
+        self.assertIn("Baska Film 1975", out)            # fremder Titel: unveraendert
+        self.assertEqual(bridge.align_movie_release_years(xml, "Ohne Jahr", ["x"]), xml)
+
     def test_bridge_key_is_masked_in_gui_config(self):
         self.assertEqual(
             bridge._mask_config({"bridge_api_key": "secret-value"})["bridge_api_key"],
