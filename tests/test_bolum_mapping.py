@@ -95,5 +95,65 @@ class QueryWithYearTests(unittest.TestCase):
         self.assertTrue(native.called, "Anreicherung wurde bei Jahres-Anfrage uebersprungen")
 
 
+
+class TrackerTypoAndRewriteTests(unittest.TestCase):
+    def test_clean_tracker_tokens(self):
+        self.assertEqual(bridge.clean_tracker_episode_tokens("Cukur SO3 BL10(2019.11.25)HDTV 720P"),
+                         "Cukur S03E10(2019.11.25)HDTV 720P")
+        self.assertEqual(bridge.clean_tracker_episode_tokens("Ezel BL S01E03 2160p WEB-DL"),
+                         "Ezel S01E03 2160p WEB-DL")
+        self.assertEqual(bridge.clean_tracker_episode_tokens("Blade Runner 2049 1080p"),
+                         "Blade Runner 2049 1080p")
+
+    def test_filter_torznab_items_keeps_only_matching_titles(self):
+        xml = (b'<?xml version="1.0"?><rss><channel>'
+               b'<item><title>Pardon (2005) 1080p AMZN Web-DL</title><guid>a</guid></item>'
+               b'<item><title>Pardon Me Boys 2019</title><guid>b</guid></item>'
+               b'<item><title>Anderer Film 2005</title><guid>c</guid></item>'
+               b'</channel></rss>')
+        out = bridge.filter_torznab_items(xml, ["Pardon"]).decode()
+        self.assertIn("Pardon (2005)", out)
+        self.assertNotIn("Anderer Film", out)
+        self.assertIsNone(bridge.filter_torznab_items(xml, ["Gibt Es Nicht"]))
+
+
+class RewriteYearTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = dict(bridge._config)
+        bridge._config["bridge_api_key"] = "bridge-test-key-1234567890"
+        self.client = bridge.app.test_client()
+
+    def tearDown(self):
+        bridge._config.clear()
+        bridge._config.update(self.saved)
+        bridge.title_cache._cache.pop("the prince 2023", None)
+        bridge.title_cache._cache.pop("sakar sakir", None)
+
+    def _search(self, url, xml, titles, cache_key, cached_titles):
+        bridge.title_cache._cache[cache_key] = {"titles": set(cached_titles), "updated": None}
+        with patch.object(bridge, "fetch_torznab", return_value=xml), \
+             patch.object(bridge, "fetch_jackett_json_as_torznab", return_value=None), \
+             patch.object(bridge, "get_episode_map", return_value=None), \
+             patch.object(bridge.title_cache, "get_search_titles", return_value=titles):
+            return self.client.get(url + "&apikey=bridge-test-key-1234567890").data.decode()
+
+    def test_no_double_year_for_series_with_year_in_title(self):
+        xml = (b'<?xml version="1.0"?><rss><channel>'
+               b'<item><title>Prens S03E02 4K MAX Web-DL [TR] DDP5.1 H.265 HEVC-TURG</title><guid>a</guid></item>'
+               b'</channel></rss>')
+        body = self._search("/torznab/api?t=tvsearch&q=The+Prince+2023&season=3&limit=12", xml,
+                            ["Prens", "The Prince (2023)"], "the prince 2023", ["Prens", "The Prince (2023)"])
+        self.assertIn("The Prince (2023) S03E02", body)
+        self.assertNotIn("2023 2023", body)
+
+    def test_resolution_is_not_taken_as_year(self):
+        xml = (b'<?xml version="1.0"?><rss><channel>'
+               b'<item><title>Sakar Sakir 1080p WEB-DL AAC H264</title><guid>a</guid></item>'
+               b'</channel></rss>')
+        body = self._search("/torznab/api?t=search&q=Sakar+%C5%9Eakir+1977&limit=13", xml,
+                            ["Sakar Şakir", "Sakar Sakir"], "sakar sakir", ["Sakar Şakir", "Sakar Sakir"])
+        self.assertIn("1977 1080p", body)
+
+
 if __name__ == "__main__":
     unittest.main()

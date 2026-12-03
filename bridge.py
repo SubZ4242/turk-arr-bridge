@@ -2145,9 +2145,12 @@ def _bolum_follows_series_title(title: str, series_titles: list[str]) -> bool:
                 rest = rest[2:]
             elif rest[0].isdigit() and len(rest) > 1 and rest[1] == 'sezon':
                 rest = rest[2:]
+            elif re.fullmatch(r's\d{1,2}', rest[0]):
+                rest = rest[1:]
             else:
                 break
-        if rest and (rest[0].isdigit() or rest[0] in ('bolum', 'blm', 'bl')):
+        if rest and (rest[0].isdigit() or rest[0] in ('bolum', 'blm', 'bl')
+                     or re.fullmatch(r'(bolum|blm|bl)\d{1,4}', rest[0])):
             return True
     return False
 
@@ -2186,6 +2189,19 @@ def resolve_bolum_episode(title: str, episode_map: Optional[dict],
     return episode_map["absolute"].get(number)
 
 
+def clean_tracker_episode_tokens(title: str) -> str:
+    """Behebt typische Schreibfehler, an denen Sonarr scheitert.
+
+    - "SO3" (Buchstabe O statt Null) -> "S03"
+    - "BL S01E03" (Bölüm-Kuerzel vor SxxEyy) -> "S01E03"
+    """
+    cleaned = re.sub(r'\bSO(\d)\b', r'S0\1', title or '')
+    cleaned = re.sub(r'\bS(\d{1,2})\s*BL\s*(\d{1,3})\b',
+                     lambda m: f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}", cleaned, flags=re.I)
+    cleaned = re.sub(r'\bBL\s+(?=S\d{1,2}E\d{1,3}\b)', '', cleaned, flags=re.I)
+    return re.sub(r'\s{2,}', ' ', cleaned).strip()
+
+
 def rewrite_bolum_title(title: str, episode: tuple[int, int]) -> str:
     """Ersetzt die Bölüm-Angabe durch SxxEyy, Rest des Titels bleibt erhalten."""
     marker = f"S{episode[0]:02d}E{episode[1]:02d}"
@@ -2196,6 +2212,24 @@ def rewrite_bolum_title(title: str, episode: tuple[int, int]) -> str:
             new_title = re.sub(r'\bSezon\s*0?\d{1,2}\b|\b\d{1,2}\s*\.\s*Sezon\b', '', new_title, flags=re.I)
             return re.sub(r'\s{2,}', ' ', new_title).strip()
     return title
+
+
+def filter_torznab_items(xml: bytes, search_titles: list[str]) -> Optional[bytes]:
+    """Behaelt nur Releases, die eindeutig zu einem der Suchtitel gehoeren."""
+    try:
+        tree = etree.fromstring(xml)
+    except Exception:
+        return None
+    channel = tree.find(".//channel")
+    if channel is None:
+        return None
+    kept = 0
+    for item in list(channel.findall("item")):
+        if release_matches_search(item.findtext("title", ""), search_titles):
+            kept += 1
+        else:
+            channel.remove(item)
+    return etree.tostring(tree, xml_declaration=True, encoding="UTF-8") if kept else None
 
 
 def align_movie_release_years(xml: bytes, query: str, search_titles: list[str]) -> bytes:
@@ -3330,6 +3364,34 @@ def torznab_proxy():
     except Exception:
         pass
 
+    # ── Film-Suchen: Treffer der Jackett-Webschnittstelle ergaenzen ──────────
+    # Die Weboberflaeche (JSON) liefert oft mehr als der Torznab-Endpunkt.
+    season_param_early = params.get("season", "") or params.get("se", "")
+    if t in ("movie", "search") and not season_param_early:
+        try:
+            json_titles = []
+            seen_json = set()
+            preferred = [x for x in unique_titles if any(c in x for c in "İıŞşĞğÜüÖöÇç")]
+            for cand in preferred + [query_without_year] + unique_titles:
+                key = normalize_for_search(cand)
+                if key and key not in seen_json:
+                    seen_json.add(key)
+                    json_titles.append(cand)
+                if len(json_titles) >= 3:
+                    break
+            extra_xml = []
+            for cand in json_titles:
+                json_result = fetch_jackett_json_as_torznab(cand)
+                if json_result:
+                    filtered = filter_torznab_items(json_result, unique_titles)
+                    if filtered:
+                        extra_xml.append(filtered)
+            if extra_xml:
+                merged = merge_torznab_results([merged] + extra_xml)
+                item_count = len(etree.fromstring(merged).findall(".//item"))
+        except Exception as e:
+            logger.error(f"[JACKETT-JSON] Film-Ergaenzung fehlgeschlagen: {e}")
+
     # ── Boxset-Fallback ──────────────────────────────────────────────
     # Jede tvsearch mit season-Parameter vollstaendig anreichern:
     # 1. Torznab kann trotz vorhandener Treffer weitere Episoden unterschlagen.
@@ -3452,6 +3514,11 @@ def torznab_proxy():
                         existing_guids.add(guid_text)
                         continue
 
+                    # Tracker-Schreibfehler bereinigen ("SO3", "BL S01E03").
+                    cleaned = clean_tracker_episode_tokens(title_el)
+                    if cleaned != title_el:
+                        item.find("title").text = cleaned
+                        title_el = cleaned
                     # "95.Bölüm"-Releases auf Sonarrs Staffel/Folge umrechnen.
                     bolum_ep = resolve_bolum_episode(title_el, episode_map, unique_titles)
                     if bolum_ep is not None:
@@ -3609,6 +3676,10 @@ def torznab_proxy():
                     t_el = item.find("title")
                     if t_el is None or not t_el.text:
                         continue
+                    cleaned = clean_tracker_episode_tokens(t_el.text)
+                    if cleaned != t_el.text:
+                        t_el.text = cleaned
+                        converted += 1
                     episode = resolve_bolum_episode(t_el.text, episode_map, unique_titles)
                     if episode is not None:
                         t_el.text = rewrite_bolum_title(t_el.text, episode)
@@ -3730,7 +3801,8 @@ def torznab_proxy():
             # Dazu finden wir die Position ab der Meta-Info beginnt.
 
             # Jahr extrahieren (z.B. "1976", "(1976)", "[1976]")
-            year_match = re.search(r'[\(\[]?(\d{4})[\)\]]?', orig_title)
+            # Nur echte Jahre (19xx/20xx) – "1080p" oder "2160p" sind keine Jahreszahl.
+            year_match = re.search(r'[\(\[]?(?<!\d)((?:19|20)\d{2})(?![\dpP])[\)\]]?', orig_title)
             year_str = ""
             meta_start = len(orig_title)
             if year_match:
@@ -3773,8 +3845,9 @@ def torznab_proxy():
 
             # Falls query ein Jahr enthält, aber der Orig-Titel keins hat → Jahr aus Query nehmen
             if not year_match:
-                q_year = re.search(r'\b(\d{4})\b', query)
-                if q_year:
+                q_year = re.search(r'\b((?:19|20)\d{2})\b', query)
+                # "The Prince (2023)" + "2023" wuerde Sonarr verwirren.
+                if q_year and q_year.group(1) not in canonical_title:
                     year_str = q_year.group(1)
                     suffix = f"{year_str} {suffix}" if suffix else year_str
 
