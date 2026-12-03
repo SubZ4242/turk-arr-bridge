@@ -99,7 +99,9 @@ class QueryWithYearTests(unittest.TestCase):
 class TrackerTypoAndRewriteTests(unittest.TestCase):
     def test_clean_tracker_tokens(self):
         self.assertEqual(bridge.clean_tracker_episode_tokens("Cukur SO3 BL10(2019.11.25)HDTV 720P"),
-                         "Cukur S03E10(2019.11.25)HDTV 720P")
+                         "Cukur S03E10 (2019.11.25) HDTV 720P")
+        self.assertEqual(bridge.clean_tracker_episode_tokens("Pit S03E12(2019.12.09)HDTV"),
+                         "Pit S03E12 (2019.12.09) HDTV")
         self.assertEqual(bridge.clean_tracker_episode_tokens("Ezel BL S01E03 2160p WEB-DL"),
                          "Ezel S01E03 2160p WEB-DL")
         self.assertEqual(bridge.clean_tracker_episode_tokens("Blade Runner 2049 1080p"),

@@ -2194,11 +2194,15 @@ def clean_tracker_episode_tokens(title: str) -> str:
 
     - "SO3" (Buchstabe O statt Null) -> "S03"
     - "BL S01E03" (Bölüm-Kuerzel vor SxxEyy) -> "S01E03"
+    - "S03E12(2019.12.09)HDTV" -> "S03E12 (2019.12.09) HDTV"
     """
     cleaned = re.sub(r'\bSO(\d)\b', r'S0\1', title or '')
     cleaned = re.sub(r'\bS(\d{1,2})\s*BL\s*(\d{1,3})\b',
                      lambda m: f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}", cleaned, flags=re.I)
     cleaned = re.sub(r'\bBL\s+(?=S\d{1,2}E\d{1,3}\b)', '', cleaned, flags=re.I)
+    # "S03E12(2019.12.09)HDTV" haelt Sonarr ohne Leerzeichen fuer eine Tagesfolge.
+    cleaned = re.sub(r'(\bS\d{1,2}E\d{1,3})(?=[(\[])', r'\1 ', cleaned, flags=re.I)
+    cleaned = re.sub(r'([)\]])(?=[A-Za-z0-9])', r'\1 ', cleaned)
     return re.sub(r'\s{2,}', ' ', cleaned).strip()
 
 
