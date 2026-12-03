@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("CONFIG_FILE", "/tmp/turk-arr-bridge-test-config.json")
 
@@ -67,6 +68,31 @@ class BolumMappingTests(unittest.TestCase):
         self.assertEqual(cache.series_id_for("Yargı"), 7)
         self.assertEqual(cache.series_id_for("Family Secrets 2021"), 7)
         self.assertIsNone(cache.series_id_for("Unbekannt"))
+
+
+
+class QueryWithYearTests(unittest.TestCase):
+    """Regression: Anfragen mit Jahreszahl ueberschrieben frueher den Suchtyp."""
+
+    def setUp(self):
+        self.saved = dict(bridge._config)
+        bridge._config["bridge_api_key"] = "bridge-test-key-1234567890"
+        self.client = bridge.app.test_client()
+
+    def tearDown(self):
+        bridge._config.clear()
+        bridge._config.update(self.saved)
+
+    def test_tvsearch_with_year_still_enriches(self):
+        empty = b'<?xml version="1.0"?><rss><channel><title>x</title></channel></rss>'
+        with patch.object(bridge, "fetch_torznab", return_value=empty), \
+             patch.object(bridge, "fetch_jackett_json_as_torznab", return_value=None) as native, \
+             patch.object(bridge.title_cache, "get_search_titles", return_value=["Babil"]):
+            response = self.client.get(
+                "/torznab/api?t=tvsearch&q=The+Choice+2020&season=1&limit=11"
+                "&apikey=bridge-test-key-1234567890")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(native.called, "Anreicherung wurde bei Jahres-Anfrage uebersprungen")
 
 
 if __name__ == "__main__":

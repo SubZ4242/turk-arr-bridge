@@ -3256,13 +3256,18 @@ def torznab_proxy():
         # der Indexer besser matcht – aber nur wenn sie nicht schon drin ist
         year_match = re.search(r'\d{4}$', query)
         year_str = (" " + year_match.group()) if year_match else ""
-        for t in search_titles_base:
-            t_with_year = t + year_str if year_str and not t.endswith(year_match.group()) else t
+        # Eigener Schleifenname: "t" ist der Torznab-Suchtyp (tvsearch/movie)
+        # und darf hier nicht ueberschrieben werden, sonst entfallen bei
+        # Anfragen mit Jahreszahl Anreicherung, Bölüm- und Jahreskorrektur.
+        for base_title in search_titles_base:
+            t_with_year = (base_title + year_str
+                           if year_str and not base_title.endswith(year_match.group())
+                           else base_title)
             if t_with_year not in search_titles:
                 search_titles.append(t_with_year)
             # Auch ohne Jahr als Suchvariante behalten
-            if t not in search_titles:
-                search_titles.append(t)
+            if base_title not in search_titles:
+                search_titles.append(base_title)
 
     # Entferne Duplikate (normalisiert), aber behalte sowohl türkische als auch
     # ASCII-Varianten, da Indexer unterschiedlich benennen (z.B. "Çukur" vs "Cukur")
@@ -3648,15 +3653,15 @@ def torznab_proxy():
             # Auch ohne Jahreszahl vergleichen (Cache hat keine Jahre in Titeln)
             query_ascii_no_year = re.sub(r'\s*\d{4}$', '', query_ascii).strip()
             ascii_matches = []
-            for t in candidates:
-                t_ascii = normalize_for_search(strip_turkish_chars(t))
-                if t_ascii == query_ascii or t_ascii == query_ascii_no_year:
-                    ascii_matches.append(t)
+            for cand in candidates:
+                cand_ascii = normalize_for_search(strip_turkish_chars(cand))
+                if cand_ascii == query_ascii or cand_ascii == query_ascii_no_year:
+                    ascii_matches.append(cand)
             if not ascii_matches:
-                for t in candidates:
-                    t_ascii = normalize_for_search(strip_turkish_chars(t))
-                    if (query_ascii_no_year and t_ascii.startswith(query_ascii_no_year)):
-                        ascii_matches.append(t)
+                for cand in candidates:
+                    cand_ascii = normalize_for_search(strip_turkish_chars(cand))
+                    if (query_ascii_no_year and cand_ascii.startswith(query_ascii_no_year)):
+                        ascii_matches.append(cand)
 
             best_match = None
             if ascii_matches:
