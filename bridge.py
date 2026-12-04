@@ -2256,6 +2256,8 @@ def _words_of(value: str) -> list[str]:
 
 def _starts_with_title(release: str, search_titles: list[str]) -> bool:
     """Release beginnt mit einem Suchtitel UND danach kommt kein weiteres Titelwort."""
+    # Reine Wort-Klammern ("(Matix)", "[TR]") sind Zusaetze, kein Titelbestandteil.
+    release = re.sub(r'[(\[][^)\]\d]*[)\]]', ' ', release or '')
     words = _words_of(release)
     if not words:
         return False
@@ -2281,6 +2283,9 @@ def release_belongs_to(title: str, search_titles: list[str]) -> bool:
     if _starts_with_title(title, search_titles):
         return True
     parts = re.split(r'\s+-\s+|(?<=[A-Za-z\u00c0-\u024f])-(?=[A-Z\u00c0-\u024f])', title or '')
+    # "Türkischer Titel - English Title (2014)": Titel steht vollstaendig vor dem Strich.
+    if len(parts) > 1 and _starts_with_title(parts[0], search_titles):
+        return True
     return any(_starts_with_title(part, search_titles) for part in parts[1:3])
 
 

@@ -186,6 +186,12 @@ class RewriteSafetyTests(unittest.TestCase):
         self.assertTrue(bridge.release_belongs_to("Muslum 2018 1080p NF WEB-DL", ["Müslüm"]))
         self.assertTrue(bridge.release_belongs_to("Müslüm (2018) [TR] 1080p", ["Müslüm"]))
         self.assertTrue(bridge.release_belongs_to("Eşkıya 1996 1080p BluRay", ["Eşkıya"]))
+        self.assertTrue(bridge.release_belongs_to("Kis Uykusu - Winter Sleep (2014) 1080p BluRay", ["Kış Uykusu"]))
+        self.assertTrue(bridge.release_belongs_to(
+            "Bir Zamanlar Anadolu'da - Once Upon a Time in Anatolia (2011) 720p", ["Bir Zamanlar Anadolu'da"]))
+        self.assertTrue(bridge.release_belongs_to("The Matrix (Matix) 1999 2160p UHD", ["The Matrix"]))
+        self.assertFalse(bridge.release_belongs_to("Muslum Gurses - Klasikleri 3 Album [MP3]", ["Müslüm"]))
+        self.assertFalse(bridge.release_belongs_to("Sesli Sinema 1 - The Matrix [Podcast~M4A]", ["The Matrix"]))
         self.assertTrue(bridge.release_belongs_to("Ayla The Daughter of War 2017 1080p",
                                                   ["Ayla", "Ayla: The Daughter of War"]))
 
