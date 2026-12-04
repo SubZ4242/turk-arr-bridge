@@ -4008,14 +4008,18 @@ def torznab_proxy():
         # deshalb zusaetzlich gezielt "Titel <Bölüm-Nummer>" ab.
         if ep_param and season_param.isdigit() and ep_param.isdigit():
             try:
-                ep_map = get_episode_map(title_cache.series_id_for(query))
+                ep_series_id = title_cache.series_id_for(query)
+                ep_map = get_episode_map(ep_series_id)
                 numbers = absolute_numbers_for(ep_map, int(season_param), int(ep_param))
+                # Tracker fuehren den tuerkischen Titel in ASCII ("Kurtlar Vadisi Pusu").
+                original = title_cache.entry("series", ep_series_id).get("original", "")
+                turkish = [x for x in unique_titles if any(c in x for c in "İıŞşĞğÜüÖöÇç")]
                 bases = []
-                for base in [strip_turkish_chars(query_without_year)] + unique_titles:
-                    base = re.sub(r'\s*\(?(19|20)\d{2}\)?\s*$', '', base).strip()
+                for base in [original] + turkish + [query_without_year] + unique_titles:
+                    base = strip_turkish_chars(re.sub(r'\s*\(?(19|20)\d{2}\)?\s*$', '', base or '')).strip()
                     if base and normalize_for_search(base) not in {normalize_for_search(b) for b in bases}:
                         bases.append(base)
-                    if len(bases) >= 2:
+                    if len(bases) >= 3:
                         break
                 for number in numbers[:2]:
                     for base in bases:
