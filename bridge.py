@@ -2246,7 +2246,21 @@ _TITLE_END_TOKEN = re.compile(
     r'remastered|restorasyonlu|extended|uncut|directors|director|sansursuz|'
     r'aac|ac3|dd|ddp|dts|x264|x265|h264|h265|hevc|avc|xvid|vp9|av1|opus|'
     r'proper|repack|internal|limited|hdr|hdr10|dv|sdr|imax|turg|tt|mkv|mp4|'
-    r'truehd|atmos|eng|en|sub|subs|altyazili|dublaj|izle|full|hd|fhd'
+    r'truehd|atmos|eng|en|sub|subs|altyazili|dublaj|izle|full|hd|fhd|yerli'
+)
+
+# Eindeutig kein Film/keine Serie: Hoerbuch, Musik, Buch, Kurs ...
+_NON_VIDEO_RE = re.compile(
+    r'sesli\s*kitap|audio\s*book|audiobook|podcast|\bmp3\b|\bflac\b|\bm4[ab]\b|\bepub\b|\bpdf\b|'
+    r'e-?book|\bkitap\b|\balbum\b|discograph|diskograf|soundtrack|\bost\b|film\s*m[uü]zik|'
+    r'\bkbps\b|\d\s*kbps|e[gğ]itim\s*seti|\bkurs\b',
+    re.IGNORECASE,
+)
+# Typische Video-Merkmale eines Film-/Serien-Releases
+_VIDEO_RE = re.compile(
+    r'\b\d{3,4}p\b|web-?dl|webrip|blu-?ray|bdrip|brrip|dvdrip|hdtv|hdrip|x26[45]|h\.?26[45]|'
+    r'hevc|\bavc\b|xvid|remux|\buhd\b|\b4k\b|\bmkv\b|\bmp4\b',
+    re.IGNORECASE,
 )
 
 
@@ -2280,11 +2294,14 @@ def release_belongs_to(title: str, search_titles: list[str]) -> bool:
     Olmaz" (andere Serie) oder "... Umut Tabak" (Hoerbuch) fremd, waehrend
     "Müslüm 2018 1080p" und "Hunting Season-Av Mevsimi (2010)" dazugehoeren.
     """
+    if _NON_VIDEO_RE.search(title or ''):
+        return False
     if _starts_with_title(title, search_titles):
         return True
     parts = re.split(r'\s+-\s+|(?<=[A-Za-z\u00c0-\u024f])-(?=[A-Z\u00c0-\u024f])', title or '')
     # "Türkischer Titel - English Title (2014)": Titel steht vollstaendig vor dem Strich.
-    if len(parts) > 1 and _starts_with_title(parts[0], search_titles):
+    # Gilt nur fuer Video-Releases ("Titel - Autor" waere sonst ein Buch).
+    if len(parts) > 1 and _VIDEO_RE.search(title or '') and _starts_with_title(parts[0], search_titles):
         return True
     return any(_starts_with_title(part, search_titles) for part in parts[1:3])
 

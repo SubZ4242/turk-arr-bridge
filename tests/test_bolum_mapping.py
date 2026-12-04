@@ -187,6 +187,11 @@ class RewriteSafetyTests(unittest.TestCase):
         self.assertTrue(bridge.release_belongs_to("Müslüm (2018) [TR] 1080p", ["Müslüm"]))
         self.assertTrue(bridge.release_belongs_to("Eşkıya 1996 1080p BluRay", ["Eşkıya"]))
         self.assertTrue(bridge.release_belongs_to("Kis Uykusu - Winter Sleep (2014) 1080p BluRay", ["Kış Uykusu"]))
+        self.assertTrue(bridge.release_belongs_to("Kis Uykusu - Winter Sleep (2014) Yerli Film - 1080P H264", ["Kış Uykusu"]))
+        self.assertTrue(bridge.release_belongs_to("Recep Ivedik 6 Yerli Film 1080p WEB-DL", ["Recep İvedik 6"]))
+        self.assertFalse(bridge.release_belongs_to("Ataturk - Fabio L. Grassi [TURG] [Sesli Kitap] [AAC]", ["Atatürk"]))
+        self.assertFalse(bridge.release_belongs_to("Ataturk - Fabio L. Grassi", ["Atatürk"]))
+        self.assertFalse(bridge.release_belongs_to("Incir Receli 2011 Soundtrack [MP3]", ["İncir Reçeli"]))
         self.assertTrue(bridge.release_belongs_to(
             "Bir Zamanlar Anadolu'da - Once Upon a Time in Anatolia (2011) 720p", ["Bir Zamanlar Anadolu'da"]))
         self.assertTrue(bridge.release_belongs_to("The Matrix (Matix) 1999 2160p UHD", ["The Matrix"]))
