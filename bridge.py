@@ -2413,6 +2413,27 @@ def is_other_part(release: str, titles: list[str]) -> bool:
     return bool(rest) and bool(_SEQUEL_TOKEN_RE.fullmatch(rest[0]))
 
 
+def belongs_to_other_library_movie(release: str, arr_id=None, wanted_year=None) -> bool:
+    """Gehoert das Release laut Radarr-Bibliothek eindeutig zu einem ANDEREN Film?
+
+    Die Suchvarianten eines Films enthalten manchmal Titel der Fortsetzung
+    ("Organize İşler" bekommt "Organize Isler 2 Sazan Sarmali" dazu). Dann haelt
+    is_other_part() die Fortsetzung fuer den gesuchten Film. Die Bibliothek kennt
+    beide Teile getrennt und entscheidet hier eindeutig.
+    """
+    try:
+        entry = match_library_release(release, {"movie"})
+    except Exception:  # noqa: BLE001 - Bibliothek nicht geladen: wie bisher
+        return False
+    if not entry:
+        return False
+    if arr_id is not None:
+        return entry["id"] != int(arr_id)
+    if wanted_year is not None and isinstance(entry.get("year"), int):
+        return entry["year"] != wanted_year
+    return False
+
+
 def build_rewritten_title(orig_title: str, canonical_title: str, query: str) -> str:
     """Ersetzt den Titelteil eines Releases, Jahr/Staffel/Qualitaet bleiben erhalten."""
     # Nur echte Jahre (19xx/20xx) – "1080p" oder "2160p" sind keine Jahreszahl.
@@ -2571,6 +2592,8 @@ def align_movie_release_years(xml: bytes, query: str, search_titles: list[str]) 
         if t_el is None or not t_el.text or not release_belongs_to(t_el.text, search_titles):
             continue
         if is_other_part(t_el.text, search_titles) or MULTI_MOVIE_RE.search(t_el.text):
+            continue
+        if belongs_to_other_library_movie(t_el.text, wanted_year=wanted_year):
             continue
         rel_year = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', t_el.text)
         if rel_year and abs(int(rel_year.group(1)) - wanted_year) == 1:
@@ -4392,6 +4415,7 @@ def torznab_proxy():
                     logger.debug(f"[REWRITE] ASCII-Fallback für '{query}': '{canonical_title}'")
 
         # Den Zieltitel bei Sonarr/Radarr gegenpruefen (z.B. interner englischer Titel).
+        arr_id = None
         arr_kind = "series" if (t == "tvsearch" or season_param) else (
             "movie" if t in ("movie", "search") else None)
         if arr_kind:
@@ -4425,7 +4449,8 @@ def torznab_proxy():
                 continue
             # "Film 2 (2018)" ist bei der Suche nach "Film 2017" ein anderer Teil.
             if arr_kind == "movie" and (MULTI_MOVIE_RE.search(orig_title)
-                                        or is_other_part(orig_title, unique_titles + [canonical_title])):
+                                        or is_other_part(orig_title, unique_titles + [canonical_title])
+                                        or belongs_to_other_library_movie(orig_title, arr_id=arr_id)):
                 continue
             orig_norm = normalize_for_search(orig_title)
             # ASCII-normalisierter Vergleich (türkische Sonderzeichen ignorieren)

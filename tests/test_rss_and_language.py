@@ -155,6 +155,28 @@ class RssTests(unittest.TestCase):
         # Sonarr-RSS sieht nur Serien
         self.assertIsNone(self.match("Ayla (2017) 1080p", ("series",)))
 
+    def test_sequel_from_mixed_search_variants_is_not_rewritten_to_part_one(self):
+        # Die Suchvarianten von Teil 1 enthielten die Titel von Teil 2; ohne
+        # Bibliotheks-Abgleich wurde "Organize isler 2-Sazan Sarmali" zu Teil 1.
+        self.cache.add_mapping("Krumme Dinger am Bosporus", ["Organize Isler"], "Organize İşler",
+                               movie_id=801, movie_meta={"year": 2005})
+        self.cache.add_mapping("Pénzcsapda", ["Organize Isler 2 Sazan Sarmali"],
+                               "Organize İşler: Sazan Sarmalı", movie_id=879, movie_meta={"year": 2019})
+        release = "Organize isler 2-Sazan Sarmali 1080P NF WEB-DL H264 DD 5.1 TURG"
+        self.assertTrue(bridge.belongs_to_other_library_movie(release, arr_id=801))
+        self.assertFalse(bridge.belongs_to_other_library_movie(release, arr_id=879))
+        self.assertFalse(bridge.belongs_to_other_library_movie(
+            "Organize Isler (2005) 1080p WEB-DL", arr_id=801))
+        # Jahres-Angleichung: Teil 2 ist nicht "Teil 1 mit falschem Jahr"
+        self.cache.add_mapping("Eyyvah Eyvah", [], "", movie_id=160, movie_meta={"year": 2010})
+        self.cache.add_mapping("Eyyvah Eyvah 2", [], "", movie_id=157, movie_meta={"year": 2011})
+        xml = ('<rss><channel><item><title>Eyyvah Eyvah 2 2011 1080p NF WEB-DL</title></item>'
+               '<item><title>Eyyvah Eyvah 2009 1080p NF WEB-DL</title></item></channel></rss>').encode()
+        out = bridge.align_movie_release_years(
+            xml, "Eyyvah Eyvah 2010", ["Eyyvah Eyvah", "Eyyvah Eyvah 2"]).decode()
+        self.assertIn("Eyyvah Eyvah 2 2011", out)
+        self.assertIn("Eyyvah Eyvah 2010 1080p", out)
+
     def test_rss_feed_is_rewritten(self):
         xml = ('<?xml version="1.0" encoding="UTF-8"?><rss><channel>'
                '<item><title>Yargi 12.Blm (2021.09.05) 1080p WEB-DL AAC2.0 H.264-TURG</title><guid>a</guid></item>'
