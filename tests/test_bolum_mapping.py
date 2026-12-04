@@ -69,6 +69,38 @@ class BolumMappingTests(unittest.TestCase):
         self.assertEqual(cache.series_id_for("Family Secrets 2021"), 7)
         self.assertIsNone(cache.series_id_for("Unbekannt"))
 
+    def test_movie_id_prefers_real_title_and_query_year(self):
+        # Die Fortsetzung wird zuerst geladen; ihr Kurztitel darf den
+        # gleichnamigen ersten Film nicht ueberdecken.
+        cache = bridge.TitleCache()
+        cache.add_mapping("Kutsal Damacana: Dracoola", [], "Kutsal Damacana: Dracoola",
+                          movie_id=113, movie_meta={"year": 2011})
+        cache.add_mapping("Kutsal Damacana", [], "Kutsal Damacana",
+                          movie_id=271, movie_meta={"year": 2007})
+        cache.add_mapping("Çalgı Çengi: İkimiz", [], "Çalgı Çengi: İkimiz",
+                          movie_id=200, movie_meta={"year": 2017})
+        cache.add_mapping("Çalgı Çengi", ["Calgi Cengi"], "Çalgı Çengi",
+                          movie_id=294, movie_meta={"year": 2011})
+        self.assertEqual(cache.movie_id_for("Kutsal Damacana 2007"), 271)
+        self.assertEqual(cache.movie_id_for("Kutsal Damacana"), 271)
+        self.assertEqual(cache.movie_id_for("Kutsal Damacana Dracoola 2011"), 113)
+        self.assertEqual(cache.movie_id_for("Çalgı Çengi 2011"), 294)
+        self.assertEqual(cache.movie_id_for("Calgi Cengi 2011"), 294)
+        self.assertEqual(cache.movie_id_for("Çalgı Çengi İkimiz 2017"), 200)
+
+    def test_movie_id_short_title_still_resolves_when_unique(self):
+        cache = bridge.TitleCache()
+        cache.add_mapping("Organize İşler: Sazan Sarmalı", [], "", movie_id=5,
+                          movie_meta={"year": 2019})
+        self.assertEqual(cache.movie_id_for("Organize İşler 2019"), 5)
+
+    def test_short_title_year_picks_sequel_when_only_it_matches(self):
+        cache = bridge.TitleCache()
+        cache.add_mapping("Kutsal Damacana", [], "", movie_id=271, movie_meta={"year": 2007})
+        cache.add_mapping("Kutsal Damacana: Dracoola", [], "", movie_id=113,
+                          movie_meta={"year": 2011})
+        self.assertEqual(cache.movie_id_for("Kutsal Damacana 2011"), 113)
+
 
 
 class QueryWithYearTests(unittest.TestCase):

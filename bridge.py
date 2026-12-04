@@ -2402,8 +2402,10 @@ class TitleCache:
         self.ttl = ttl_seconds
         self._cache: dict = {}  # normalized_title → {titles: [...], updated: datetime}
         self._tvdb_titles: dict[str, str] = {}  # TVDB-ID → Sonarr-Haupttitel
-        self._series_ids: dict[str, int] = {}  # normalisierter Alias → Sonarr-Serien-ID
-        self._movie_ids: dict[str, int] = {}   # normalisierter Alias → Radarr-Film-ID
+        # normalisierter Alias → IDs; zuerst echte Titel, danach abgeleitete
+        # Kurztitel ("Çalgı Çengi: İkimiz" → "Çalgı Çengi"), die mehrdeutig sind.
+        self._series_ids: dict[str, list[tuple[bool, int]]] = {}  # (schwach?, Sonarr-ID)
+        self._movie_ids: dict[str, list[tuple[bool, int]]] = {}   # (schwach?, Radarr-ID)
         self._movie_meta: dict[int, dict] = {}  # Radarr-Film-ID → {clean, year}
         self._last_refresh: Optional[datetime] = None
 
@@ -2429,12 +2431,15 @@ class TitleCache:
         # Lange internationale Titel enthalten oft einen Untertitel, waehrend
         # Tracker nur den kurzen Haupttitel fuehren ("Titel: The Story ...").
         # Nur eindeutige Trenner verwenden, um beliebige Wortkuerzungen zu meiden.
+        short_keys = set()
         for separator in (":", " - "):
             if separator in international_title:
                 short_title = international_title.split(separator, 1)[0].strip(" .-")
                 if len(normalize_for_search(short_title)) >= 4:
                     all_titles.add(short_title)
                     all_titles.add(strip_turkish_chars(short_title))
+                    short_keys.add(self._cache_key(short_title))
+                    short_keys.add(self._cache_key(strip_turkish_chars(short_title)))
 
         # Originaltitel
         if original_title:
@@ -2503,37 +2508,70 @@ class TitleCache:
         if tvdb_id:
             self._tvdb_titles[str(tvdb_id)] = international_title
 
+        # Abgeleitete Kurztitel sind nur dann schwach, wenn sie nicht zugleich
+        # ein echter Titel (Haupt-, Original- oder Alternativtitel) sind.
+        full_keys = {self._cache_key(x) for x in
+                     [international_title, ascii_international, original_title,
+                      strip_turkish_chars(original_title)] + list(alternate_titles)
+                     + [strip_turkish_chars(a) for a in alternate_titles] if x}
+        weak_keys = short_keys - full_keys
+
         if series_id:
-            for title in all_titles:
-                alias_key = self._cache_key(title)
-                if alias_key:
-                    self._series_ids.setdefault(alias_key, int(series_id))
+            self._register_id(self._series_ids, all_titles, weak_keys, int(series_id))
 
         if movie_id:
             self._movie_meta[int(movie_id)] = dict(movie_meta or {})
-            for title in all_titles:
-                alias_key = self._cache_key(title)
-                if alias_key:
-                    self._movie_ids.setdefault(alias_key, int(movie_id))
+            self._register_id(self._movie_ids, all_titles, weak_keys, int(movie_id))
+
+    def _register_id(self, store: dict, titles, weak_keys: set, arr_id: int):
+        for title in titles:
+            alias_key = self._cache_key(title)
+            if not alias_key:
+                continue
+            ids = store.setdefault(alias_key, [])
+            weak = alias_key in weak_keys
+            if (False, arr_id) in ids or (weak and (True, arr_id) in ids):
+                continue
+            if (True, arr_id) in ids:
+                ids.remove((True, arr_id))
+            ids.append((weak, arr_id))
+            ids.sort(key=lambda e: e[0])  # echte Titel vor Kurztiteln (stabil)
+
+    @staticmethod
+    def _id_candidates(store: dict, query_key: str) -> list[int]:
+        key_no_year = re.sub(r'\s*\d{4}$', '', query_key).strip()
+        out = []
+        for k in dict.fromkeys([query_key, key_no_year]):
+            for _weak, arr_id in store.get(k, []):
+                if arr_id not in out:
+                    out.append(arr_id)
+        return out
 
     def movie_id_for(self, query: str) -> Optional[int]:
-        """Radarr-Film-ID zu einem Suchbegriff (mit oder ohne Jahreszahl)."""
-        key = self._cache_key(query)
-        if key in self._movie_ids:
-            return self._movie_ids[key]
-        key_no_year = re.sub(r'\s*\d{4}$', '', key).strip()
-        return self._movie_ids.get(key_no_year)
+        """Radarr-Film-ID zu einem Suchbegriff (mit oder ohne Jahreszahl).
+
+        Mehrere Filme koennen denselben Kurztitel teilen ("Kutsal Damacana" und
+        "Kutsal Damacana: Dracoola"). Dann entscheidet die Jahreszahl der Anfrage.
+        """
+        ids = self._id_candidates(self._movie_ids, self._cache_key(query))
+        if len(ids) > 1:
+            q_year = re.search(r'\b((?:19|20)\d{2})$', (query or '').strip())
+            if q_year:
+                wanted = int(q_year.group(1))
+                for tolerance in (0, 1):
+                    for arr_id in ids:
+                        year = self._movie_meta.get(arr_id, {}).get("year")
+                        if isinstance(year, int) and abs(year - wanted) <= tolerance:
+                            return arr_id
+        return ids[0] if ids else None
 
     def movie_meta(self, movie_id: Optional[int]) -> dict:
         return self._movie_meta.get(int(movie_id), {}) if movie_id else {}
 
     def series_id_for(self, query: str) -> Optional[int]:
         """Sonarr-Serien-ID zu einem Suchbegriff (mit oder ohne Jahreszahl)."""
-        key = self._cache_key(query)
-        if key in self._series_ids:
-            return self._series_ids[key]
-        key_no_year = re.sub(r'\s*\d{4}$', '', key).strip()
-        return self._series_ids.get(key_no_year)
+        ids = self._id_candidates(self._series_ids, self._cache_key(query))
+        return ids[0] if ids else None
 
     def title_for_tvdb_id(self, tvdb_id) -> str:
         """Liefert den Sonarr-Titel zu einer Torznab-TVDB-ID."""
