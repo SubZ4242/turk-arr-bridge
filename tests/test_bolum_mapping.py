@@ -1,6 +1,6 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("CONFIG_FILE", "/tmp/turk-arr-bridge-test-config.json")
 
@@ -155,6 +155,57 @@ class RewriteYearTests(unittest.TestCase):
         body = self._search("/torznab/api?t=search&q=Sakar+%C5%9Eakir+1977&limit=13", xml,
                             ["Sakar Şakir", "Sakar Sakir"], "sakar sakir", ["Sakar Şakir", "Sakar Sakir"])
         self.assertIn("1977 1080p", body)
+
+
+
+class RewriteSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = dict(bridge._config)
+        bridge._config["bridge_api_key"] = "bridge-test-key-1234567890"
+        self.client = bridge.app.test_client()
+        bridge._verified_title_cache.clear()
+
+    def tearDown(self):
+        bridge._config.clear()
+        bridge._config.update(self.saved)
+        bridge._verified_title_cache.clear()
+        bridge.title_cache._cache.pop("muslum", None)
+
+    def test_release_belongs_to(self):
+        self.assertTrue(bridge.release_belongs_to("Hunting Season-Av Mevsimi (2010) 1080p", ["Av Mevsimi"]))
+        self.assertTrue(bridge.release_belongs_to("Paper Lives - Kagittan Hayatlar (2021) 720p", ["Kağıttan Hayatlar"]))
+        self.assertFalse(bridge.release_belongs_to("This Is Muslum Gurses - Spotify [320 kbps]", ["Müslüm"]))
+        self.assertFalse(bridge.release_belongs_to("Bu Dinciler O Muslumanlara Benzemiyor-Soner Yalcin", ["Müslüm"]))
+        self.assertFalse(bridge.release_belongs_to("Yarin Yokmus Gibi S01 1080p", ["Gibi", "As If"]))
+        self.assertFalse(bridge.release_belongs_to("Neoskola - Agility Is Hayatinda Ceviklik-Ahmet Akdag", ["Dağ"]))
+
+    def test_unrelated_releases_are_not_rewritten(self):
+        xml = ('<?xml version="1.0"?><rss><channel>'
+               '<item><title>This Is Muslum Gurses - Spotify [320 kbps]</title><guid>a</guid></item>'
+               '<item><title>Muslum 2018 1080p NF WEB-DL</title><guid>b</guid></item>'
+               '</channel></rss>').encode()
+        bridge.title_cache._cache["muslum"] = {"titles": {"Müslüm", "Muslum"}, "updated": None}
+        with patch.object(bridge, "fetch_torznab", return_value=xml), \
+             patch.object(bridge, "fetch_jackett_json_as_torznab", return_value=None), \
+             patch.object(bridge.title_cache, "get_search_titles", return_value=["Müslüm", "Muslum"]):
+            body = self.client.get("/torznab/api?t=search&q=M%C3%BCsl%C3%BCm+2018&limit=21"
+                                   "&apikey=bridge-test-key-1234567890").data.decode()
+        self.assertIn("This Is Muslum Gurses - Spotify", body)
+        self.assertNotIn("Müslüm 2018</title>", body)
+        self.assertIn("Müslüm 2018 1080p", body)
+
+    def test_verified_arr_title_uses_arr_parser(self):
+        def fake_get(url, params=None, headers=None, timeout=None):
+            hit = {"movie": {"id": 5}} if params["title"].startswith("iftarsoda") else {"movie": None}
+            return Mock(ok=True, json=lambda: hit)
+        with patch.object(bridge, "RADARR_URL", "http://radarr"), \
+             patch.object(bridge, "RADARR_API_KEY", "k"), \
+             patch.object(bridge.requests, "get", side_effect=fake_get) as get:
+            self.assertEqual(bridge.verified_arr_title(
+                "movie", 5, ["İftarlık Gazoz", "Iftarlik Gazoz", "iftarsoda"], 2016), "iftarsoda")
+            calls = get.call_count
+            bridge.verified_arr_title("movie", 5, ["İftarlık Gazoz"], 2016)
+            self.assertEqual(get.call_count, calls)  # zweiter Aufruf aus dem Cache
 
 
 if __name__ == "__main__":

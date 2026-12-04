@@ -2229,11 +2229,77 @@ def filter_torznab_items(xml: bytes, search_titles: list[str]) -> Optional[bytes
         return None
     kept = 0
     for item in list(channel.findall("item")):
-        if release_matches_search(item.findtext("title", ""), search_titles):
+        if release_belongs_to(item.findtext("title", ""), search_titles):
             kept += 1
         else:
             channel.remove(item)
     return etree.tostring(tree, xml_declaration=True, encoding="UTF-8") if kept else None
+
+
+def release_belongs_to(title: str, search_titles: list[str]) -> bool:
+    """Gehoert ein Release eindeutig zu einem der Suchtitel?
+
+    Neben "Titel ..." auch die verbreitete Form "English Title - Türkischer Titel"
+    bzw. "English Title-Türkischer Titel". Alben, Bücher oder andere Serien, die
+    nur aehnliche Woerter enthalten, gehoeren nicht dazu.
+    """
+    if release_matches_search(title, search_titles):
+        return True
+    parts = re.split(r'\s+-\s+|(?<=[A-Za-z\u00c0-\u024f])-(?=[A-Z\u00c0-\u024f])', title or '')
+    return any(release_matches_search(part, search_titles) for part in parts[1:3])
+
+
+_verified_title_cache: dict[tuple[str, int], tuple[float, Optional[str]]] = {}
+_verified_title_lock = threading.Lock()
+VERIFIED_TITLE_TTL = 6 * 3600
+
+
+def verified_arr_title(kind: str, arr_id: Optional[int], candidates: list[str],
+                       year: Optional[int] = None) -> Optional[str]:
+    """Fragt Sonarr/Radarr selbst, unter welchem Titel ein Release erkannt wird.
+
+    Radarr vergleicht z.B. mit seinem internen (oft englischen) Titel. Ein
+    korrekt umbenanntes "İftarlık Gazoz" wird dann trotzdem abgelehnt, weil
+    Radarr den Film als "Iftar Soda" fuehrt. Der Parser von Sonarr/Radarr ist
+    die verlaessliche Quelle; das Ergebnis wird je Film/Serie zwischengespeichert.
+    """
+    if not arr_id:
+        return None
+    base, key = (SONARR_URL, SONARR_API_KEY) if kind == "series" else (RADARR_URL, RADARR_API_KEY)
+    if not base or not key:
+        return None
+    now = time.time()
+    with _verified_title_lock:
+        cached = _verified_title_cache.get((kind, int(arr_id)))
+        if cached and now - cached[0] < VERIFIED_TITLE_TTL:
+            return cached[1]
+    found = None
+    seen = set()
+    for cand in candidates:
+        cand = (cand or "").strip()
+        norm = normalize_for_search(cand)
+        if not cand or norm in seen:
+            continue
+        seen.add(norm)
+        if len(seen) > 10:
+            break
+        probe = (f"{cand} S01E01 1080p WEB-DL" if kind == "series"
+                 else f"{cand} {year or ''} 1080p WEB-DL".replace("  ", " "))
+        try:
+            resp = requests.get(f"{base}/api/v3/parse", params={"title": probe},
+                                headers={"X-Api-Key": key}, timeout=10)
+            data = resp.json() if resp.ok else {}
+        except Exception:
+            continue
+        hit = (data.get("series") or {}) if kind == "series" else (data.get("movie") or {})
+        if hit.get("id") == int(arr_id):
+            found = cand
+            break
+    with _verified_title_lock:
+        _verified_title_cache[(kind, int(arr_id))] = (now, found)
+    if found:
+        logger.info(f"[ARR-TITLE] {kind} {arr_id}: Releases werden als '{found}' erkannt")
+    return found
 
 
 def align_movie_release_years(xml: bytes, query: str, search_titles: list[str]) -> bytes:
@@ -2280,13 +2346,16 @@ class TitleCache:
         self._cache: dict = {}  # normalized_title → {titles: [...], updated: datetime}
         self._tvdb_titles: dict[str, str] = {}  # TVDB-ID → Sonarr-Haupttitel
         self._series_ids: dict[str, int] = {}  # normalisierter Alias → Sonarr-Serien-ID
+        self._movie_ids: dict[str, int] = {}   # normalisierter Alias → Radarr-Film-ID
+        self._movie_meta: dict[int, dict] = {}  # Radarr-Film-ID → {clean, year}
         self._last_refresh: Optional[datetime] = None
 
     def _cache_key(self, title: str) -> str:
         return normalize_for_search(title)
 
     def add_mapping(self, international_title: str, alternate_titles: list[str],
-                    original_title: str = "", tvdb_id=None, series_id=None):
+                    original_title: str = "", tvdb_id=None, series_id=None,
+                    movie_id=None, movie_meta: Optional[dict] = None):
         """Fügt ein Titel-Mapping hinzu."""
         key = self._cache_key(international_title)
         all_titles = set()
@@ -2382,6 +2451,24 @@ class TitleCache:
                 alias_key = self._cache_key(title)
                 if alias_key:
                     self._series_ids.setdefault(alias_key, int(series_id))
+
+        if movie_id:
+            self._movie_meta[int(movie_id)] = dict(movie_meta or {})
+            for title in all_titles:
+                alias_key = self._cache_key(title)
+                if alias_key:
+                    self._movie_ids.setdefault(alias_key, int(movie_id))
+
+    def movie_id_for(self, query: str) -> Optional[int]:
+        """Radarr-Film-ID zu einem Suchbegriff (mit oder ohne Jahreszahl)."""
+        key = self._cache_key(query)
+        if key in self._movie_ids:
+            return self._movie_ids[key]
+        key_no_year = re.sub(r'\s*\d{4}$', '', key).strip()
+        return self._movie_ids.get(key_no_year)
+
+    def movie_meta(self, movie_id: Optional[int]) -> dict:
+        return self._movie_meta.get(int(movie_id), {}) if movie_id else {}
 
     def series_id_for(self, query: str) -> Optional[int]:
         """Sonarr-Serien-ID zu einem Suchbegriff (mit oder ohne Jahreszahl)."""
@@ -2644,7 +2731,9 @@ def refresh_title_cache(cache: TitleCache):
         alts = [a.get("title", "") for a in m.get("alternateTitles", []) if a.get("title")]
         original = m.get("originalTitle", "") or ""
         if title:
-            cache.add_mapping(title, alts, original)
+            cache.add_mapping(title, alts, original, movie_id=m.get("id"),
+                              movie_meta={"clean": m.get("cleanTitle", ""),
+                                          "year": m.get("year")})
 
     # Gelernte Mappings (persistente Lern-DB) immer mit einlesen
     _load_learned_into_cache(cache)
@@ -3758,6 +3847,26 @@ def torznab_proxy():
                     canonical_title = strip_turkish_chars(query)
                     logger.debug(f"[REWRITE] ASCII-Fallback für '{query}': '{canonical_title}'")
 
+        # Den Zieltitel bei Sonarr/Radarr gegenpruefen (z.B. interner englischer Titel).
+        arr_kind = "series" if (t == "tvsearch" or season_param) else (
+            "movie" if t in ("movie", "search") else None)
+        if arr_kind:
+            arr_id = (title_cache.series_id_for(query) if arr_kind == "series"
+                      else title_cache.movie_id_for(query))
+            if arr_id:
+                meta = title_cache.movie_meta(arr_id) if arr_kind == "movie" else {}
+                q_year = re.search(r'\b((?:19|20)\d{2})$', query.strip())
+                year_hint = int(q_year.group(1)) if q_year else meta.get("year")
+                pool = sorted(title_cache._cache.get(_ck, {}).get("titles", set())) if _ck else []
+                candidates = ([canonical_title, query_without_year]
+                              + [x for x in pool if any(c in x for c in "İıŞşĞğÜüÖöÇç")]
+                              + [x for x in pool if not any(c in x for c in "İıŞşĞğÜüÖöÇç")]
+                              + ([meta["clean"]] if meta.get("clean") else []))
+                verified = verified_arr_title(arr_kind, arr_id, candidates, year_hint)
+                if verified and verified != canonical_title:
+                    logger.info(f"[REWRITE] Zieltitel '{canonical_title}' → '{verified}' (von {arr_kind} bestaetigt)")
+                    canonical_title = verified
+
         canonical_norm = normalize_for_search(canonical_title)
 
         # Qualitäts-Tokens die wir aus dem Original-Titel extrahieren und anhängen
@@ -3774,6 +3883,10 @@ def torznab_proxy():
             if t_el is None or not t_el.text:
                 continue
             orig_title = t_el.text
+            # Fremde Releases (Alben, Buecher, andere Serien) nie auf den
+            # gesuchten Titel umschreiben – sonst nimmt Radarr/Sonarr sie an.
+            if not release_belongs_to(orig_title, unique_titles + [canonical_title]):
+                continue
             orig_norm = normalize_for_search(orig_title)
             # ASCII-normalisierter Vergleich (türkische Sonderzeichen ignorieren)
             orig_ascii = normalize_for_search(strip_turkish_chars(orig_title))
