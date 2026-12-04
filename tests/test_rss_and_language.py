@@ -75,8 +75,11 @@ class RewriteHelperTests(unittest.TestCase):
 
     def test_single_season_pack(self):
         emap = _single_season_map()
-        self.assertEqual(bridge.single_season_pack_title("Sahsiyet (2018) 1080p WEB-DL AAC H264", emap),
+        self.assertEqual(bridge.single_season_pack_title("Sahsiyet (2018) 1080p WEB-DL AAC H264", emap, 2018),
                          "Sahsiyet (2018) S01 1080p WEB-DL AAC H264")
+        # Gleichnamiger Film aus einem anderen Jahr bzw. Serienjahr unbekannt
+        self.assertIsNone(bridge.single_season_pack_title("Persona (1966) 1080p BluRay", emap, 2018))
+        self.assertIsNone(bridge.single_season_pack_title("Sahsiyet (2018) 1080p WEB-DL", emap))
         self.assertEqual(bridge.single_season_pack_title("Sahsiyet Tum Bolumler 1080p WEB-DL", emap),
                          "Sahsiyet Tum Bolumler S01 1080p WEB-DL")
         for title in ("Sahsiyet S01E03 1080p", "Sahsiyet 3.Blm 1080p", "Sahsiyet S02 1080p",
@@ -149,6 +152,24 @@ class RssTests(unittest.TestCase):
         self.assertIn("Family Secrets (2021) S02E03 720p WEB-DL", out)
         self.assertIn("Ayla: The Daughter of War (2017) TURKISH 1080p NF WEB-DL [TR-EN]", out)
         self.assertIn("Tamamen Baska Dizi 5.Blm 1080p", out)
+
+    def test_rss_series_without_episode_stays_unless_single_season_pack(self):
+        self.cache.add_mapping("Persona", ["Sahsiyet"], "Şahsiyet", series_id=11, year=2018)
+        self.cache.add_mapping("The Choice (2020)", ["Babil"], "Babil", series_id=12)
+        single = {11: _single_season_map()}
+        with patch.object(bridge, "get_episode_map", lambda sid: single.get(sid, _episode_map())):
+            rewrite = lambda t: bridge.rewrite_library_release(t, bridge.match_library_release(t, {"series"}))
+            self.assertEqual(rewrite("Sahsiyet 2018 1080p WEB-DL AAC H.264 TURG"),
+                             "Persona 2018 S01 1080p WEB-DL AAC H.264 TURG")
+            self.assertEqual(rewrite("Babil - Babylon (2022) 1080p WEB-DL [TR-EN]"),
+                             "Babil - Babylon (2022) 1080p WEB-DL [TR-EN]")
+            self.assertEqual(rewrite("Yargi Butun Bolumler"), "Yargi Butun Bolumler")
+            self.assertEqual(rewrite("Sahsiyet (1966) 1080p BluRay"), "Sahsiyet (1966) 1080p BluRay")
+
+    def test_tracker_typo_without_e(self):
+        self.assertEqual(bridge.clean_tracker_episode_tokens("Leyla ile Mecnun S0108 1080p"),
+                         "Leyla ile Mecnun S01E08 1080p")
+        self.assertEqual(bridge.clean_tracker_episode_tokens("Film S2016 1080p"), "Film S2016 1080p")
 
     def test_rss_passthrough_hook(self):
         class Upstream:

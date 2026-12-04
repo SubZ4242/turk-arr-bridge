@@ -2193,10 +2193,13 @@ def clean_tracker_episode_tokens(title: str) -> str:
     """Behebt typische Schreibfehler, an denen Sonarr scheitert.
 
     - "SO3" (Buchstabe O statt Null) -> "S03"
+    - "S0108" (E vergessen) -> "S01E08"
     - "BL S01E03" (Bölüm-Kuerzel vor SxxEyy) -> "S01E03"
     - "S03E12(2019.12.09)HDTV" -> "S03E12 (2019.12.09) HDTV"
     """
     cleaned = re.sub(r'\bSO(\d)\b', r'S0\1', title or '')
+    # "S0108" (fehlendes E) -> "S01E08"
+    cleaned = re.sub(r'\bS(0\d)(\d{2,3})\b', r'S\1E\2', cleaned)
     cleaned = re.sub(r'\bS(\d{1,2})\s*BL\s*(\d{1,3})\b',
                      lambda m: f"S{int(m.group(1)):02d}E{int(m.group(2)):02d}", cleaned, flags=re.I)
     cleaned = re.sub(r'\bBL\s+(?=S\d{1,2}E\d{1,3}\b)', '', cleaned, flags=re.I)
@@ -2444,7 +2447,8 @@ def build_rewritten_title(orig_title: str, canonical_title: str, query: str) -> 
     return f"{canonical_title} {suffix}" if suffix else canonical_title
 
 
-def single_season_pack_title(title: str, episode_map: Optional[dict]) -> Optional[str]:
+def single_season_pack_title(title: str, episode_map: Optional[dict],
+                             series_year: Optional[int] = None) -> Optional[str]:
     """Komplettpaket einer Serie mit nur einer Staffel als S01-Paket kennzeichnen.
 
     "Sahsiyet (2018) 1080p" oder "Sahsiyet Tüm Bölümler" enthalten die ganze
@@ -2455,6 +2459,10 @@ def single_season_pack_title(title: str, episode_map: Optional[dict]) -> Optiona
     if re.search(r'\bS\d{1,2}\s*E\d|\bS\d{1,2}\b|\bE\d{1,3}\b|sezon|(?<![\d.])\d{1,3}\s*-\s*\d{1,3}(?![\dp])', title, re.I):
         return None
     if any(p.search(title) for p in BOLUM_PATTERNS) or RELEASE_DATE_RE.search(title):
+        return None
+    # Ein Film gleichen Namens ("Persona (1966)") ist kein Paket der Serie.
+    years = [int(y) for y in re.findall(r'(?<!\d)((?:19|20)\d{2})(?![\dpP])', title)]
+    if years and (not isinstance(series_year, int) or all(abs(y - series_year) > 1 for y in years)):
         return None
     year = re.search(r'[\(\[]?(?<!\d)(?:19|20)\d{2}(?![\dpP]|[.\-_]\d)[\)\]]?', title)
     if year:
@@ -2594,7 +2602,8 @@ class TitleCache:
 
     def add_mapping(self, international_title: str, alternate_titles: list[str],
                     original_title: str = "", tvdb_id=None, series_id=None,
-                    movie_id=None, movie_meta: Optional[dict] = None):
+                    movie_id=None, movie_meta: Optional[dict] = None,
+                    year: Optional[int] = None):
         """Fügt ein Titel-Mapping hinzu."""
         key = self._cache_key(international_title)
         all_titles = set()
@@ -2702,7 +2711,7 @@ class TitleCache:
             self._entries[(kind, arr_id)] = {
                 "kind": kind, "id": arr_id, "title": international_title,
                 "original": original_title or "", "titles": sorted(all_titles),
-                "year": (movie_meta or {}).get("year"),
+                "year": (movie_meta or {}).get("year") or year,
             }
             self._entry_index = None
 
@@ -2754,6 +2763,9 @@ class TitleCache:
                         if isinstance(year, int) and abs(year - wanted) <= tolerance:
                             return arr_id
         return ids[0] if ids else None
+
+    def entry(self, kind: str, arr_id: Optional[int]) -> dict:
+        return self._entries.get((kind, int(arr_id)), {}) if arr_id else {}
 
     def library_index(self) -> dict[str, list]:
         """Erstes Titelwort → [(Titelwoerter, Eintrag)] fuer den RSS-Abgleich."""
@@ -3047,7 +3059,7 @@ def refresh_title_cache(cache: TitleCache):
         original = s.get("originalTitle", "") or ""
         if title:
             cache.add_mapping(title, alts, original, tvdb_id=s.get("tvdbId"),
-                              series_id=s.get("id"))
+                              series_id=s.get("id"), year=s.get("year"))
 
     # Radarr Filme
     movies = fetch_radarr_movies(RADARR_URL, RADARR_API_KEY)
@@ -3708,9 +3720,19 @@ def rewrite_library_release(title: str, entry: dict) -> str:
     """Schreibt ein RSS-Release so um, wie es die Suche fuer diesen Titel taete."""
     if entry["kind"] == "series":
         new_title = clean_tracker_episode_tokens(title)
-        episode = resolve_bolum_episode(new_title, get_episode_map(entry["id"]), entry["titles"])
+        episode_map = get_episode_map(entry["id"])
+        episode = resolve_bolum_episode(new_title, episode_map, entry["titles"])
         if episode is not None:
             new_title = rewrite_bolum_title(new_title, episode)
+        if not re.search(r'\bS\d{1,2}(?:\s*E\d{1,3})?\b', new_title, re.I):
+            # Ohne Folge/Staffel kann Sonarr nichts damit anfangen; nur ein
+            # Komplettpaket einer Ein-Staffel-Serie ist eindeutig Staffel 1.
+            pack = (single_season_pack_title(new_title, episode_map, entry.get("year"))
+                    if re.search(r'box\s*set|komple|t[uü]m\s*b|b[uü]t[uü]n\s*b|complete', new_title, re.I)
+                    or _TECH_ANCHOR_RE.search(new_title) else None)
+            if not pack:
+                return title
+            new_title = pack
         canonical = verified_arr_title("series", entry["id"], _arr_title_candidates(entry)) or entry["title"]
         return build_rewritten_title(new_title, canonical, entry["title"])
 
@@ -4086,7 +4108,8 @@ def torznab_proxy():
 
                     # Serie mit nur einer Staffel: Komplettpaket = Staffel 1.
                     if season_param == "1" or season_param == "01":
-                        pack_title = single_season_pack_title(title_el, episode_map)
+                        pack_title = single_season_pack_title(
+                            title_el, episode_map, title_cache.entry("series", series_id).get("year"))
                         if (pack_title and release_belongs_to(title_el, unique_titles)
                                 and not re.search(r'S\d{1,2}\s*-\s*S?\d', title_el, re.I)):
                             item.find("title").text = pack_title
