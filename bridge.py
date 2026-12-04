@@ -2236,17 +2236,52 @@ def filter_torznab_items(xml: bytes, search_titles: list[str]) -> Optional[bytes
     return etree.tostring(tree, xml_declaration=True, encoding="UTF-8") if kept else None
 
 
+# Token, die direkt nach einem Titel stehen duerfen, ohne dass es ein anderes
+# Werk ist: Jahr, Folgen-/Staffelangabe, Qualitaet, Quelle, Sprache, Gruppe ...
+_TITLE_END_TOKEN = re.compile(
+    r'(19|20)\d{2}|\d+\w*|s\d+\w*|so\d+|e\d+|'
+    r'bolum|blm|bl|sezon|final|ozel|box|boxset|complete|komple|tum|butun|'
+    r'bluray|blu|bdrip|brrip|bd|dvdrip|dvd|webrip|web|webdl|hdtv|hdrip|tvrip|uhd|remux|'
+    r'tr|turkce|dual|multi|amzn|nf|dsnp|hmax|max|exxen|blutv|tabii|gain|tod|puhu|atv|'
+    r'remastered|restorasyonlu|extended|uncut|directors|director|sansursuz|'
+    r'aac|ac3|dd|ddp|dts|x264|x265|h264|h265|hevc|avc|xvid|vp9|av1|opus|'
+    r'proper|repack|internal|limited|hdr|hdr10|dv|sdr|imax|turg|tt|mkv|mp4|'
+    r'truehd|atmos|eng|en|sub|subs|altyazili|dublaj|izle|full|hd|fhd'
+)
+
+
+def _words_of(value: str) -> list[str]:
+    return re.sub(r'[^a-z0-9]+', ' ', strip_turkish_chars(value or '').lower()).split()
+
+
+def _starts_with_title(release: str, search_titles: list[str]) -> bool:
+    """Release beginnt mit einem Suchtitel UND danach kommt kein weiteres Titelwort."""
+    words = _words_of(release)
+    if not words:
+        return False
+    for search_title in search_titles:
+        wanted = _words_of(re.sub(r'\s*\(?(19|20)\d{2}\)?\s*$', '', search_title or ''))
+        if not wanted or len(''.join(wanted)) < 3 or words[:len(wanted)] != wanted:
+            continue
+        rest = words[len(wanted):]
+        if not rest or _TITLE_END_TOKEN.fullmatch(rest[0]):
+            return True
+    return False
+
+
 def release_belongs_to(title: str, search_titles: list[str]) -> bool:
     """Gehoert ein Release eindeutig zu einem der Suchtitel?
 
-    Neben "Titel ..." auch die verbreitete Form "English Title - Türkischer Titel"
-    bzw. "English Title-Türkischer Titel". Alben, Bücher oder andere Serien, die
-    nur aehnliche Woerter enthalten, gehoeren nicht dazu.
+    Der Titel muss am Anfang stehen (oder nach "English Title - ") und direkt
+    danach muss ein Jahr, eine Folgenangabe oder eine Qualitaetsangabe kommen.
+    So bleiben "Muslum Gurses Discography" (Album), "Eskiya Dunyaya Hukumdar
+    Olmaz" (andere Serie) oder "... Umut Tabak" (Hoerbuch) fremd, waehrend
+    "Müslüm 2018 1080p" und "Hunting Season-Av Mevsimi (2010)" dazugehoeren.
     """
-    if release_matches_search(title, search_titles):
+    if _starts_with_title(title, search_titles):
         return True
     parts = re.split(r'\s+-\s+|(?<=[A-Za-z\u00c0-\u024f])-(?=[A-Z\u00c0-\u024f])', title or '')
-    return any(release_matches_search(part, search_titles) for part in parts[1:3])
+    return any(_starts_with_title(part, search_titles) for part in parts[1:3])
 
 
 _verified_title_cache: dict[tuple[str, int], tuple[float, Optional[str]]] = {}
@@ -2319,7 +2354,7 @@ def align_movie_release_years(xml: bytes, query: str, search_titles: list[str]) 
     adjusted = 0
     for item in tree.findall(".//item"):
         t_el = item.find("title")
-        if t_el is None or not t_el.text or not release_matches_search(t_el.text, search_titles):
+        if t_el is None or not t_el.text or not release_belongs_to(t_el.text, search_titles):
             continue
         rel_year = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', t_el.text)
         if rel_year and abs(int(rel_year.group(1)) - wanted_year) == 1:

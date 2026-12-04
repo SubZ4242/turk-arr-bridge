@@ -178,6 +178,16 @@ class RewriteSafetyTests(unittest.TestCase):
         self.assertFalse(bridge.release_belongs_to("Bu Dinciler O Muslumanlara Benzemiyor-Soner Yalcin", ["Müslüm"]))
         self.assertFalse(bridge.release_belongs_to("Yarin Yokmus Gibi S01 1080p", ["Gibi", "As If"]))
         self.assertFalse(bridge.release_belongs_to("Neoskola - Agility Is Hayatinda Ceviklik-Ahmet Akdag", ["Dağ"]))
+        self.assertFalse(bridge.release_belongs_to("Muslum Gurses Discography", ["Müslüm"]))
+        self.assertFalse(bridge.release_belongs_to("Muslum Baba Belgeseli 1080p EXXEN WEB-DL", ["Müslüm"]))
+        self.assertFalse(bridge.release_belongs_to("Eskiya Dunyaya Hukumdar Olmaz S01E05 4K", ["Eşkıya"]))
+        self.assertFalse(bridge.release_belongs_to(
+            "Arthur Conan Doyle - Suç Detayda Saklıdır - Umut Tabak Sesli Kitap", ["Umut"]))
+        self.assertTrue(bridge.release_belongs_to("Muslum 2018 1080p NF WEB-DL", ["Müslüm"]))
+        self.assertTrue(bridge.release_belongs_to("Müslüm (2018) [TR] 1080p", ["Müslüm"]))
+        self.assertTrue(bridge.release_belongs_to("Eşkıya 1996 1080p BluRay", ["Eşkıya"]))
+        self.assertTrue(bridge.release_belongs_to("Ayla The Daughter of War 2017 1080p",
+                                                  ["Ayla", "Ayla: The Daughter of War"]))
 
     def test_unrelated_releases_are_not_rewritten(self):
         xml = ('<?xml version="1.0"?><rss><channel>'
