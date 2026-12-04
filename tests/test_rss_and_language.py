@@ -73,6 +73,21 @@ class RewriteHelperTests(unittest.TestCase):
         self.assertEqual(build("Ayla 1080p WEB-DL", "Ayla: The Daughter of War", "Ayla 2017"),
                          "Ayla: The Daughter of War 2017 1080p WEB-DL")
 
+    def test_quality_token_only_as_whole_word(self):
+        self.assertEqual(bridge.build_rewritten_title("Matrix REMUX 1080p", "Matrix", "Matrix 1999"),
+                         "Matrix 1999 REMUX 1080p")
+
+    def test_movie_collections_are_detected(self):
+        for title in ("Matrix - The Ultimate Collection BR REMUX-d3g",
+                      "The Matrix Trilogy (1999-2003) 1080p DUAL [TR-EN] BluRay",
+                      "The Matrix (1999-2021) BOXSET 1080p DUAL BluRay",
+                      "Cakallarla Dans I-II-III-IV-V 1080p NF WEB-DL",
+                      "Yol Arkadasim 1-2 (2017-2018) 1080p NF WEB-DL"):
+            self.assertTrue(bridge.MULTI_MOVIE_RE.search(title), title)
+        for title in ("Matrix 1999 1080p BluRay DTS x264", "Ayla (2017) 1080p DDP5.1 H.264-TURG",
+                      "Hababam Sinifi 1975 2160p WEB-DL OPUS2 0 VP9", "Film (2010) AAC2.0 - 1080p"):
+            self.assertFalse(bridge.MULTI_MOVIE_RE.search(title), title)
+
     def test_single_season_pack(self):
         emap = _single_season_map()
         self.assertEqual(bridge.single_season_pack_title("Sahsiyet (2018) 1080p WEB-DL AAC H264", emap, 2018),
@@ -136,6 +151,7 @@ class RssTests(unittest.TestCase):
         self.assertIsNone(self.match("Yol Arkadasim 2 (2018) 1080p"))
         self.assertIsNone(self.match("Ayla Vuslat (2021) 1080p"))
         self.assertIsNone(self.match("Muslum Gurses Discografi mp3"))
+        self.assertIsNone(self.match("Ayla Trilogy (2017-2020) 1080p"))
         # Sonarr-RSS sieht nur Serien
         self.assertIsNone(self.match("Ayla (2017) 1080p", ("series",)))
 

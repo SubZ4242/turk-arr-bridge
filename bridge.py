@@ -2312,11 +2312,20 @@ def release_belongs_to(title: str, search_titles: list[str]) -> bool:
 # ── Hilfen fuer Titel-Umschreibung, Sprache und Fortsetzungen ─────────────
 
 # Qualitaets-Tokens, ab denen der "Meta-Teil" eines Release-Titels beginnt.
+# Nur ganze Woerter: "TR" darf nicht in "Matrix" gefunden werden.
 REWRITE_QUALITY_RE = re.compile(
-    r'(4K|2160p|1080p|720p|480p|BDRip|BluRay|Blu-Ray|WEBRip|WEB-DL|HDTV|'
+    r'(?<![A-Za-z0-9])(4K|2160p|1080p|720p|480p|BDRip|BluRay|Blu-Ray|WEBRip|WEB-DL|HDTV|'
     r'DVDRip|DVD|x264|x265|H\.264|H\.265|HEVC|AVC|AAC|AC3|DDP5|DTS|'
-    r'PROPER|REPACK|REMUX|HDR|SDR|Dual|TR|ENG|TurkHD|Turkish|[Ss]\d+[Ee]?\d*)',
+    r'PROPER|REPACK|REMUX|HDR|SDR|Dual|TR|ENG|TurkHD|Turkish|[Ss]\d+[Ee]?\d*)(?![A-Za-z])',
     re.IGNORECASE
+)
+
+# Mehrere Filme in einem Paket: Radarr wuerde sie sonst als einzelnen Film laden.
+MULTI_MOVIE_RE = re.compile(
+    r'collection|koleksiyon|trilog|quadrilog|box\s*set|boxset|\bbox\b|serisi|'
+    r'(?<!\d)(?:19|20)\d{2}\s*-\s*(?:19|20)\d{2}(?!\d)|'
+    r'\b(?:I{1,3}|IV|V)(?:\s*-\s*(?:I{1,3}|IV|V|VI)){1,}\b|(?<![\d.])[1-9]\s*-\s*[1-9](?![\d.p])',
+    re.IGNORECASE,
 )
 
 # Ab hier beginnt die technische Angabe (Aufloesung/Quelle/Codec).
@@ -2561,7 +2570,7 @@ def align_movie_release_years(xml: bytes, query: str, search_titles: list[str]) 
         t_el = item.find("title")
         if t_el is None or not t_el.text or not release_belongs_to(t_el.text, search_titles):
             continue
-        if is_other_part(t_el.text, search_titles):
+        if is_other_part(t_el.text, search_titles) or MULTI_MOVIE_RE.search(t_el.text):
             continue
         rel_year = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', t_el.text)
         if rel_year and abs(int(rel_year.group(1)) - wanted_year) == 1:
@@ -3692,6 +3701,8 @@ def match_library_release(title: str, kinds: set[str]) -> Optional[dict]:
         wanted = "series" if _EPISODE_HINT_RE.search(title) else "movie"
         best = [e for e in best if e["kind"] == wanted]
     if best and best[0]["kind"] == "movie":
+        if MULTI_MOVIE_RE.search(title):
+            return None
         years = [int(y) for y in re.findall(r'(?<!\d)((?:19|20)\d{2})(?![\dpP])', title)]
         if years:
             for tolerance in (0, 1):
@@ -4413,7 +4424,8 @@ def torznab_proxy():
             if not release_belongs_to(orig_title, unique_titles + [canonical_title]):
                 continue
             # "Film 2 (2018)" ist bei der Suche nach "Film 2017" ein anderer Teil.
-            if arr_kind == "movie" and is_other_part(orig_title, unique_titles + [canonical_title]):
+            if arr_kind == "movie" and (MULTI_MOVIE_RE.search(orig_title)
+                                        or is_other_part(orig_title, unique_titles + [canonical_title])):
                 continue
             orig_norm = normalize_for_search(orig_title)
             # ASCII-normalisierter Vergleich (türkische Sonderzeichen ignorieren)
