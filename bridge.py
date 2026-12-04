@@ -2306,6 +2306,173 @@ def release_belongs_to(title: str, search_titles: list[str]) -> bool:
     return any(_starts_with_title(part, search_titles) for part in parts[1:3])
 
 
+# ── Hilfen fuer Titel-Umschreibung, Sprache und Fortsetzungen ─────────────
+
+# Qualitaets-Tokens, ab denen der "Meta-Teil" eines Release-Titels beginnt.
+REWRITE_QUALITY_RE = re.compile(
+    r'(4K|2160p|1080p|720p|480p|BDRip|BluRay|Blu-Ray|WEBRip|WEB-DL|HDTV|'
+    r'DVDRip|DVD|x264|x265|H\.264|H\.265|HEVC|AVC|AAC|AC3|DDP5|DTS|'
+    r'PROPER|REPACK|REMUX|HDR|SDR|Dual|TR|ENG|TurkHD|Turkish|[Ss]\d+[Ee]?\d*)',
+    re.IGNORECASE
+)
+
+# Ab hier beginnt die technische Angabe (Aufloesung/Quelle/Codec).
+_TECH_ANCHOR_RE = re.compile(
+    r'(?<![A-Za-z0-9])(?:\d{3,4}p|4K|UHD|WEB-?DL|WEB-?Rip|WEB|Blu-?Ray|BDRip|BRRip|HDTV|'
+    r'DVDRip|DVD\d?|HDRip|TVRip|x26[45]|H\.?26[45]|HEVC|XviD|REMUX)(?![A-Za-z0-9])',
+    re.IGNORECASE,
+)
+
+# Hinweise auf tuerkische Tonspur: "[TR]", "[TR-EN]", "(EN-TR)", "TR 1080p",
+# "Türkçe Dublaj", "Yerli". "[EN-TRSubs]"/"TR Sub" sind nur Untertitel.
+_TR_AUDIO_RE = re.compile(
+    r'[\[(]\s*(?:[A-Za-z]{2,3}\s*[-+/,&]\s*)*TR(?:\s*[-+/,&]\s*[A-Za-z]{2,3})*\s*[\])]|'
+    r'(?<![A-Za-z0-9])TR(?![A-Za-z0-9])(?!\s*[-._]?\s*(?:sub|altyaz))|'
+    r't[uü]rk[cç]e\s*dubla?j|(?<![a-z])dublaj|(?<![a-z])yerli(?![a-z])',
+    re.IGNORECASE,
+)
+_SUB_MARKER_RE = re.compile(r'sub(?:s|bed|title)?(?![a-z])|altyaz', re.IGNORECASE)
+_DUB_MARKER_RE = re.compile(r'dublaj|(?<![a-z])dual(?![a-z])', re.IGNORECASE)
+
+
+def add_turkish_language_tag(title: str) -> str:
+    """Macht eine tuerkische Tonspur fuer Sonarr/Radarr erkennbar.
+
+    Radarr liest "[TR-EN]" oder "Türkçe Dublaj" nicht als Tuerkisch: Ein
+    tuerkisch-englisches Release gilt dann als rein englisch und wird bei
+    Profilen mit Sprache Tuerkisch abgelehnt; Synchronfassungen auslaendischer
+    Filme verlieren ihre Bevorzugung. Das Wort "TURKISH" vor der technischen
+    Angabe versteht der Parser ("Film 2014 TURKISH 1080p WEB-DL").
+    """
+    if not title or re.search(r'(?<![a-z])turkish(?![a-z])', title, re.IGNORECASE):
+        return title
+    if not _TR_AUDIO_RE.search(title):
+        return title
+    # Reine Untertitel-Releases ("[EN-TRSubs]", "Türkçe Altyazılı") nicht markieren.
+    if _SUB_MARKER_RE.search(title) and not _DUB_MARKER_RE.search(title):
+        return title
+    anchor = _TECH_ANCHOR_RE.search(title)
+    if anchor:
+        before, after = title[:anchor.start()].rstrip(), title[anchor.start():]
+        return f"{before} TURKISH {after}".strip()
+    return f"{title.rstrip()} TURKISH"
+
+
+def tag_turkish_audio(xml: bytes) -> bytes:
+    """Wendet add_turkish_language_tag auf alle Releases einer Torznab-Antwort an."""
+    try:
+        tree = etree.fromstring(xml)
+    except Exception:
+        return xml
+    tagged = 0
+    for item in tree.findall(".//item"):
+        t_el = item.find("title")
+        if t_el is None or not t_el.text:
+            continue
+        new_title = add_turkish_language_tag(t_el.text)
+        if new_title != t_el.text:
+            t_el.text = new_title
+            tagged += 1
+    if not tagged:
+        return xml
+    logger.info(f"[LANG] {tagged} Release(s) als TURKISH gekennzeichnet")
+    return etree.tostring(tree, xml_declaration=True, encoding="UTF-8")
+
+
+# Zahlen/roemische Ziffern direkt nach dem Titel kennzeichnen einen anderen Teil.
+_SEQUEL_TOKEN_RE = re.compile(r'(?:[2-9]|1\d|ii|iii|iv|vi|vii|viii|ix)')
+
+
+def is_other_part(release: str, titles: list[str]) -> bool:
+    """Ist das Release ein anderer Teil der Filmreihe ("Yol Arkadaşım 2" zu "Yol Arkadaşım")?
+
+    Ohne diese Pruefung wuerde "Yol Arkadasim 2 (2018)" beim Umschreiben zu
+    "Yol Arkadaşım (2017)" und Radarr laedt die Fortsetzung als ersten Teil.
+    """
+    words = _words_of(re.sub(r'[(\[][^)\]\d]*[)\]]', ' ', release or ''))
+    best = None
+    for title in titles:
+        wanted = _words_of(re.sub(r'\s*\(?(19|20)\d{2}\)?\s*$', '', title or ''))
+        if wanted and words[:len(wanted)] == wanted and (best is None or len(wanted) > len(best)):
+            best = wanted
+    if best is None:
+        return False
+    rest = words[len(best):]
+    return bool(rest) and bool(_SEQUEL_TOKEN_RE.fullmatch(rest[0]))
+
+
+def build_rewritten_title(orig_title: str, canonical_title: str, query: str) -> str:
+    """Ersetzt den Titelteil eines Releases, Jahr/Staffel/Qualitaet bleiben erhalten."""
+    # Nur echte Jahre (19xx/20xx) – "1080p" oder "2160p" sind keine Jahreszahl.
+    year_match = re.search(r'[\(\[]?(?<!\d)((?:19|20)\d{2})(?![\dpP])[\)\]]?', orig_title)
+    meta_start = len(orig_title)
+    if year_match:
+        meta_start = year_match.start()
+
+    # Staffelmarker muessen Teil des Suffix bleiben. Tuerkische Tracker
+    # verwenden neben S01 auch "Sezon 1" und "1. Sezon".
+    season_marker = re.search(
+        r'\bS\d{1,2}(?:\s*E\d{1,3})?(?:\s*-\s*S?\d{1,2})?\b|'
+        r'\bSezon\s*0?\d{1,2}\b|\b\d{1,2}\.\s*Sezon\b',
+        orig_title,
+        re.IGNORECASE,
+    )
+    if season_marker and season_marker.start() < meta_start:
+        meta_start = season_marker.start()
+
+    # Falls kein Jahr/Staffelmarker gefunden: Meta beginnt beim ersten Quality-Token
+    if not year_match:
+        first_q = REWRITE_QUALITY_RE.search(orig_title)
+        if first_q and first_q.start() < meta_start:
+            meta_start = first_q.start()
+
+    suffix = orig_title[meta_start:].strip()
+
+    # Tuerkische Staffelnotation in Sonarrs erwartetes Sxx umwandeln.
+    suffix = re.sub(r'^Sezon\s*0?(\d{1,2})\b', lambda m: f"S{int(m.group(1)):02d}",
+                    suffix, flags=re.IGNORECASE)
+    suffix = re.sub(r'^(\d{1,2})\.\s*Sezon\b', lambda m: f"S{int(m.group(1)):02d}",
+                    suffix, flags=re.IGNORECASE)
+
+    # Falls query ein Jahr enthält, aber der Orig-Titel keins hat → Jahr aus Query nehmen
+    if not year_match:
+        q_year = re.search(r'\b((?:19|20)\d{2})\b', query or '')
+        # "The Prince (2023)" + "2023" wuerde Sonarr verwirren.
+        if q_year and q_year.group(1) not in canonical_title:
+            suffix = f"{q_year.group(1)} {suffix}" if suffix else q_year.group(1)
+
+    return f"{canonical_title} {suffix}" if suffix else canonical_title
+
+
+def single_season_pack_title(title: str, episode_map: Optional[dict]) -> Optional[str]:
+    """Komplettpaket einer Serie mit nur einer Staffel als S01-Paket kennzeichnen.
+
+    "Sahsiyet (2018) 1080p" oder "Sahsiyet Tüm Bölümler" enthalten die ganze
+    (einzige) Staffel, Sonarr erkennt sie ohne Staffelangabe aber nicht.
+    """
+    if not episode_map or set(episode_map.get("seasons", {})) != {1}:
+        return None
+    if re.search(r'\bS\d{1,2}\s*E\d|\bS\d{1,2}\b|\bE\d{1,3}\b|sezon|(?<![\d.])\d{1,3}\s*-\s*\d{1,3}(?![\dp])', title, re.I):
+        return None
+    if any(p.search(title) for p in BOLUM_PATTERNS) or RELEASE_DATE_RE.search(title):
+        return None
+    year = re.search(r'[\(\[]?(?<!\d)(?:19|20)\d{2}(?![\dpP]|[.\-_]\d)[\)\]]?', title)
+    if year:
+        return f"{title[:year.end()].rstrip()} S01 {title[year.end():].lstrip()}".strip()
+    anchor = _TECH_ANCHOR_RE.search(title)
+    if anchor:
+        return f"{title[:anchor.start()].rstrip()} S01 {title[anchor.start():]}".strip()
+    return f"{title.rstrip()} S01"
+
+
+def absolute_numbers_for(episode_map: Optional[dict], season: int, episode: int) -> list[int]:
+    """Fortlaufende Bölüm-Nummern einer Folge (fuer gezielte Tracker-Suchen)."""
+    if not episode_map:
+        return []
+    return sorted(n for n, pair in episode_map.get("absolute", {}).items()
+                  if pair == (season, episode))
+
+
 _verified_title_cache: dict[tuple[str, int], tuple[float, Optional[str]]] = {}
 _verified_title_lock = threading.Lock()
 VERIFIED_TITLE_TTL = 6 * 3600
@@ -2331,6 +2498,7 @@ def verified_arr_title(kind: str, arr_id: Optional[int], candidates: list[str],
         if cached and now - cached[0] < VERIFIED_TITLE_TTL:
             return cached[1]
     found = None
+    had_error = False
     seen = set()
     for cand in candidates:
         cand = (cand or "").strip()
@@ -2345,15 +2513,22 @@ def verified_arr_title(kind: str, arr_id: Optional[int], candidates: list[str],
         try:
             resp = requests.get(f"{base}/api/v3/parse", params={"title": probe},
                                 headers={"X-Api-Key": key}, timeout=10)
-            data = resp.json() if resp.ok else {}
+            if not resp.ok:
+                had_error = True
+                continue
+            data = resp.json()
         except Exception:
+            had_error = True
             continue
         hit = (data.get("series") or {}) if kind == "series" else (data.get("movie") or {})
         if hit.get("id") == int(arr_id):
             found = cand
             break
+    # Ein kurzer Ausfall von Sonarr/Radarr darf nicht stundenlang "kein Titel"
+    # bedeuten: ohne Treffer nach einem Fehler nur 5 Minuten merken.
+    stamp = now if (found or not had_error) else now - VERIFIED_TITLE_TTL + 300
     with _verified_title_lock:
-        _verified_title_cache[(kind, int(arr_id))] = (now, found)
+        _verified_title_cache[(kind, int(arr_id))] = (stamp, found)
     if found:
         logger.info(f"[ARR-TITLE] {kind} {arr_id}: Releases werden als '{found}' erkannt")
     return found
@@ -2377,6 +2552,8 @@ def align_movie_release_years(xml: bytes, query: str, search_titles: list[str]) 
     for item in tree.findall(".//item"):
         t_el = item.find("title")
         if t_el is None or not t_el.text or not release_belongs_to(t_el.text, search_titles):
+            continue
+        if is_other_part(t_el.text, search_titles):
             continue
         rel_year = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', t_el.text)
         if rel_year and abs(int(rel_year.group(1)) - wanted_year) == 1:
@@ -2407,6 +2584,9 @@ class TitleCache:
         self._series_ids: dict[str, list[tuple[bool, int]]] = {}  # (schwach?, Sonarr-ID)
         self._movie_ids: dict[str, list[tuple[bool, int]]] = {}   # (schwach?, Radarr-ID)
         self._movie_meta: dict[int, dict] = {}  # Radarr-Film-ID → {clean, year}
+        # Bibliothek fuer den RSS-Abgleich: (Art, ID) → Titel, Aliase, Jahr
+        self._entries: dict[tuple[str, int], dict] = {}
+        self._entry_index: Optional[dict[str, list]] = None
         self._last_refresh: Optional[datetime] = None
 
     def _cache_key(self, title: str) -> str:
@@ -2516,6 +2696,16 @@ class TitleCache:
                      + [strip_turkish_chars(a) for a in alternate_titles] if x}
         weak_keys = short_keys - full_keys
 
+        if series_id or movie_id:
+            kind = "series" if series_id else "movie"
+            arr_id = int(series_id or movie_id)
+            self._entries[(kind, arr_id)] = {
+                "kind": kind, "id": arr_id, "title": international_title,
+                "original": original_title or "", "titles": sorted(all_titles),
+                "year": (movie_meta or {}).get("year"),
+            }
+            self._entry_index = None
+
         if series_id:
             self._register_id(self._series_ids, all_titles, weak_keys, int(series_id))
 
@@ -2564,6 +2754,22 @@ class TitleCache:
                         if isinstance(year, int) and abs(year - wanted) <= tolerance:
                             return arr_id
         return ids[0] if ids else None
+
+    def library_index(self) -> dict[str, list]:
+        """Erstes Titelwort → [(Titelwoerter, Eintrag)] fuer den RSS-Abgleich."""
+        index = self._entry_index
+        if index is None:
+            index = {}
+            for entry in self._entries.values():
+                seen = set()
+                for alias in entry["titles"]:
+                    words = tuple(_words_of(re.sub(r'\s*\(?(19|20)\d{2}\)?\s*$', '', alias)))
+                    if not words or len(''.join(words)) < 3 or words in seen:
+                        continue
+                    seen.add(words)
+                    index.setdefault(words[0], []).append((words, entry))
+            self._entry_index = index
+        return index
 
     def movie_meta(self, movie_id: Optional[int]) -> dict:
         return self._movie_meta.get(int(movie_id), {}) if movie_id else {}
@@ -2744,6 +2950,30 @@ def fetch_wikidata_titles_by_imdb(imdb_ids: list[str]) -> dict[str, set[str]]:
                         if re.fullmatch(r"tt\d+", value or "")})
     if not valid_ids:
         return {}
+    # Ergebnisse 24 h merken: Der Titel-Cache wird alle paar Minuten neu
+    # aufgebaut, Wikidata soll dabei nicht jedes Mal abgefragt werden.
+    now = time.time()
+    cached = {i: _wikidata_cache[i][1] for i in valid_ids
+              if i in _wikidata_cache and now - _wikidata_cache[i][0] < WIKIDATA_TTL}
+    missing = [i for i in valid_ids if i not in cached]
+    if not missing:
+        return {i: set(t) for i, t in cached.items() if t}
+    fetched = _fetch_wikidata_titles(missing)
+    if fetched is None:
+        return {i: set(t) for i, t in cached.items() if t}
+    for imdb_id in missing:
+        _wikidata_cache[imdb_id] = (now, fetched.get(imdb_id, set()))
+    merged = {i: set(t) for i, t in cached.items() if t}
+    merged.update({i: set(t) for i, t in fetched.items() if t})
+    return merged
+
+
+_wikidata_cache: dict[str, tuple[float, set[str]]] = {}
+WIKIDATA_TTL = 24 * 3600
+
+
+def _fetch_wikidata_titles(valid_ids: list[str]) -> Optional[dict[str, set[str]]]:
+    """Eine Wikidata-Abfrage; None bei Fehler (dann nichts zwischenspeichern)."""
 
     values = " ".join(f'"{value}"' for value in valid_ids)
     sparql = f"""
@@ -2779,7 +3009,7 @@ def fetch_wikidata_titles_by_imdb(imdb_ids: list[str]) -> dict[str, set[str]]:
         return mappings
     except Exception as e:
         logger.warning(f"Wikidata-Titelabfrage fehlgeschlagen: {e}")
-        return {}
+        return None
 
 
 def _load_learned_into_cache(cache: TitleCache):
@@ -2821,9 +3051,12 @@ def refresh_title_cache(cache: TitleCache):
 
     # Radarr Filme
     movies = fetch_radarr_movies(RADARR_URL, RADARR_API_KEY)
+    # Auch fuer Filme fehlen oft tuerkische Titel (Radarr fuehrt den englischen).
+    movie_wikidata = fetch_wikidata_titles_by_imdb([m.get("imdbId", "") for m in movies])
     for m in movies:
         title = m.get("title", "")
         alts = [a.get("title", "") for a in m.get("alternateTitles", []) if a.get("title")]
+        alts.extend(sorted(movie_wikidata.get(m.get("imdbId", ""), set())))
         original = m.get("originalTitle", "") or ""
         if title:
             cache.add_mapping(title, alts, original, movie_id=m.get("id"),
@@ -3400,6 +3633,150 @@ def root_redirect():
     return torznab_proxy()
 
 
+# ============================================================
+# RSS: neue Releases ohne Suchbegriff erkennen und umschreiben
+# ============================================================
+
+_EPISODE_HINT_RE = re.compile(
+    r'\bS\d{1,2}(?:\s*E\d{1,3})?\b|b[öo]l[üu]m|\bblm\b|\bsezon\b|'
+    r'(?:19|20)\d{2}[.\-_ ]\d{2}[.\-_ ]\d{2}', re.IGNORECASE)
+
+
+def match_library_release(title: str, kinds: set[str]) -> Optional[dict]:
+    """Ordnet einen Release-Titel eindeutig einer Serie/einem Film der Bibliothek zu.
+
+    Gleiche strenge Regel wie bei der Suche (Titel vorne, danach Jahr/Folge/
+    Qualitaet). Der laengste passende Titel gewinnt ("Kutsal Damacana 2 Itmen"
+    vor "Kutsal Damacana"); bei Filmen entscheidet zusaetzlich das Jahr.
+    Mehrdeutige Releases bleiben unveraendert (lieber nichts als falsch).
+    """
+    if not title or _NON_VIDEO_RE.search(title):
+        return None
+    index = title_cache.library_index()
+    parts = re.split(r'\s+-\s+|(?<=[A-Za-zÀ-ɏ])-(?=[A-ZÀ-ɏ])', title)
+    pieces = [title] + ([parts[0]] if len(parts) > 1 and _VIDEO_RE.search(title) else []) + parts[1:3]
+    best_len, best = 0, []
+    for piece in pieces:
+        words = _words_of(re.sub(r'[(\[][^)\]\d]*[)\]]', ' ', piece))
+        if not words:
+            continue
+        for alias_words, entry in index.get(words[0], []):
+            n = len(alias_words)
+            if entry["kind"] not in kinds or n < best_len or tuple(words[:n]) != alias_words:
+                continue
+            rest = words[n:]
+            # Am Stueckende (z.B. "Titel - English Title") ist "nichts mehr" ok.
+            if rest and not _TITLE_END_TOKEN.fullmatch(rest[0]):
+                continue
+            if n > best_len:
+                best_len, best = n, []
+            if all(e is not entry for e in best):
+                best.append(entry)
+        if best:
+            break
+    if not best:
+        return None
+    if len({e["kind"] for e in best}) > 1:
+        wanted = "series" if _EPISODE_HINT_RE.search(title) else "movie"
+        best = [e for e in best if e["kind"] == wanted]
+    if best and best[0]["kind"] == "movie":
+        years = [int(y) for y in re.findall(r'(?<!\d)((?:19|20)\d{2})(?![\dpP])', title)]
+        if years:
+            for tolerance in (0, 1):
+                hits = [e for e in best if isinstance(e.get("year"), int)
+                        and any(abs(e["year"] - y) <= tolerance for y in years)]
+                if hits:
+                    best = hits
+                    break
+            else:
+                return None  # anderer Film gleichen Namens (z.B. Neuverfilmung)
+        if len(best) == 1 and is_other_part(title, best[0]["titles"]):
+            return None
+    return best[0] if len(best) == 1 else None
+
+
+def _arr_title_candidates(entry: dict) -> list[str]:
+    pool = entry["titles"]
+    meta = title_cache.movie_meta(entry["id"]) if entry["kind"] == "movie" else {}
+    return ([entry["title"], entry.get("original", "")]
+            + [x for x in pool if any(c in x for c in "İıŞşĞğÜüÖöÇç")]
+            + [x for x in pool if not any(c in x for c in "İıŞşĞğÜüÖöÇç")]
+            + ([meta["clean"]] if meta.get("clean") else []))
+
+
+def rewrite_library_release(title: str, entry: dict) -> str:
+    """Schreibt ein RSS-Release so um, wie es die Suche fuer diesen Titel taete."""
+    if entry["kind"] == "series":
+        new_title = clean_tracker_episode_tokens(title)
+        episode = resolve_bolum_episode(new_title, get_episode_map(entry["id"]), entry["titles"])
+        if episode is not None:
+            new_title = rewrite_bolum_title(new_title, episode)
+        canonical = verified_arr_title("series", entry["id"], _arr_title_candidates(entry)) or entry["title"]
+        return build_rewritten_title(new_title, canonical, entry["title"])
+
+    year = entry.get("year")
+    new_title = title
+    if isinstance(year, int):
+        rel_year = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', new_title)
+        if rel_year and abs(int(rel_year.group(1)) - year) == 1:
+            new_title = new_title[:rel_year.start(1)] + str(year) + new_title[rel_year.end(1):]
+    canonical = (verified_arr_title("movie", entry["id"], _arr_title_candidates(entry), year)
+                 or entry["title"])
+    return build_rewritten_title(new_title, canonical, f"{entry['title']} {year or ''}".strip())
+
+
+def rewrite_rss_feed(xml: bytes, search_type: str) -> bytes:
+    """RSS-Feed (Anfrage ohne Suchbegriff) fuer Sonarr/Radarr aufbereiten.
+
+    Sonarr/Radarr holen neue Folgen und Filme automatisch ueber den RSS-Feed.
+    Ohne Aufbereitung erkennt Sonarr "Yargi 85.Blm" oder tuerkische Titel
+    nicht und laedt sie nie automatisch.
+    """
+    kinds = {"tvsearch": {"series"}, "movie": {"movie"}}.get(search_type, {"series", "movie"})
+    try:
+        tree = etree.fromstring(xml)
+    except Exception:
+        return xml
+    items = tree.findall(".//item")
+    if not items:
+        return xml
+    try:
+        refresh_title_cache(title_cache)
+    except Exception as e:
+        logger.warning(f"[RSS] Titel-Cache nicht aktualisierbar: {e}")
+    rewritten = 0
+    for item in items:
+        t_el = item.find("title")
+        if t_el is None or not t_el.text:
+            continue
+        try:
+            entry = match_library_release(t_el.text, kinds)
+            if entry is None:
+                continue
+            new_title = rewrite_library_release(t_el.text, entry)
+        except Exception as e:
+            logger.warning(f"[RSS] Release '{t_el.text}' nicht umschreibbar: {e}")
+            continue
+        if new_title and new_title != t_el.text:
+            logger.debug(f"[RSS] '{t_el.text}' → '{new_title}'")
+            t_el.text = new_title
+            rewritten += 1
+    if rewritten:
+        logger.info(f"[RSS] {rewritten} von {len(items)} Release(s) fuer Sonarr/Radarr umgeschrieben")
+    return tag_turkish_audio(etree.tostring(tree, xml_declaration=True, encoding="UTF-8"))
+
+
+def _passthrough_response(resp, search_type: str) -> Response:
+    content = resp.content
+    if resp.ok and search_type in ("tvsearch", "movie", "search") and content.lstrip().startswith(b"<"):
+        try:
+            content = rewrite_rss_feed(content, search_type)
+        except Exception as e:
+            logger.error(f"[RSS] Aufbereitung fehlgeschlagen: {e}")
+            content = resp.content
+    return Response(content, content_type=resp.headers.get("Content-Type", "application/xml"))
+
+
 @app.route("/api/v2.0/indexers/turktorrent/results/torznab/", methods=["GET"])
 @app.route("/api/v2.0/indexers/turktorrent/results/torznab", methods=["GET"])
 @app.route("/torznab/api", methods=["GET"])
@@ -3437,7 +3814,7 @@ def torznab_proxy():
         params["apikey"] = JACKETT_API_KEY
         try:
             resp = requests.get(UPSTREAM_TORZNAB_URL, params=params, timeout=60)
-            return Response(resp.content, content_type=resp.headers.get("Content-Type", "application/xml"))
+            return _passthrough_response(resp, t)
         except Exception as e:
             logger.error(f"Upstream Fehler: {e}")
             return Response(str(e), status=502)
@@ -3452,11 +3829,11 @@ def torznab_proxy():
             return Response(str(e), status=502)
 
     if not query:
-        # Keine Suchanfrage → direkt weiterleiten (z.B. RSS)
+        # Keine Suchanfrage → RSS: weiterleiten und fuer Sonarr/Radarr aufbereiten
         params["apikey"] = JACKETT_API_KEY
         try:
             resp = requests.get(UPSTREAM_TORZNAB_URL, params=params, timeout=60)
-            return Response(resp.content, content_type=resp.headers.get("Content-Type", "application/xml"))
+            return _passthrough_response(resp, t)
         except Exception as e:
             return Response(str(e), status=502)
 
@@ -3604,6 +3981,29 @@ def torznab_proxy():
         boxset_params["t"] = "search"
 
         boxset_results = []
+        # Der Tracker liefert hoechstens 100 Treffer je Suche. Bei langen
+        # Serien fehlen aeltere Folgen dann komplett. Episodensuchen fragen
+        # deshalb zusaetzlich gezielt "Titel <Bölüm-Nummer>" ab.
+        if ep_param and season_param.isdigit() and ep_param.isdigit():
+            try:
+                ep_map = get_episode_map(title_cache.series_id_for(query))
+                numbers = absolute_numbers_for(ep_map, int(season_param), int(ep_param))
+                bases = []
+                for base in [strip_turkish_chars(query_without_year)] + unique_titles:
+                    base = re.sub(r'\s*\(?(19|20)\d{2}\)?\s*$', '', base).strip()
+                    if base and normalize_for_search(base) not in {normalize_for_search(b) for b in bases}:
+                        bases.append(base)
+                    if len(bases) >= 2:
+                        break
+                for number in numbers[:2]:
+                    for base in bases:
+                        json_result = fetch_jackett_json_as_torznab(f"{base} {number}")
+                        if json_result:
+                            boxset_results.append(json_result)
+                if numbers:
+                    logger.info(f"[EPISODE] Gezielte Suche fuer '{query}' S{season_param}E{ep_param}: Bölüm {numbers[:2]}")
+            except Exception as e:
+                logger.warning(f"[EPISODE] Gezielte Folgensuche fehlgeschlagen: {e}")
         for search_title in unique_titles:
             try:
                 result = fetch_torznab(search_title, boxset_params)
@@ -3683,6 +4083,17 @@ def torznab_proxy():
                     if not release_matches_search(title_el, unique_titles):
                         rejected_unrelated.append(title_el)
                         continue
+
+                    # Serie mit nur einer Staffel: Komplettpaket = Staffel 1.
+                    if season_param == "1" or season_param == "01":
+                        pack_title = single_season_pack_title(title_el, episode_map)
+                        if (pack_title and release_belongs_to(title_el, unique_titles)
+                                and not re.search(r'S\d{1,2}\s*-\s*S?\d', title_el, re.I)):
+                            item.find("title").text = pack_title
+                            season_packs.append(item)
+                            existing_guids.add(guid_text)
+                            logger.info(f"[BOXSET] Komplettpaket als Staffel 1: '{title_el}' → '{pack_title}'")
+                            continue
 
                     # Zuerst prüfen: Multi-Season BoxSet?
                     is_multi = any(p.search(title_el) for p in multi_season_patterns)
@@ -3964,14 +4375,6 @@ def torznab_proxy():
 
         canonical_norm = normalize_for_search(canonical_title)
 
-        # Qualitäts-Tokens die wir aus dem Original-Titel extrahieren und anhängen
-        QUALITY_RE = re.compile(
-            r'(4K|2160p|1080p|720p|480p|BDRip|BluRay|Blu-Ray|WEBRip|WEB-DL|HDTV|'
-            r'DVDRip|DVD|x264|x265|H\.264|H\.265|HEVC|AVC|AAC|AC3|DDP5|DTS|'
-            r'PROPER|REPACK|REMUX|HDR|SDR|Dual|TR|ENG|TurkHD|Turkish|[Ss]\d+[Ee]?\d*)',
-            re.IGNORECASE
-        )
-
         rewritten = 0
         for item in rewrite_tree.findall(".//item"):
             t_el = item.find("title")
@@ -3981,6 +4384,9 @@ def torznab_proxy():
             # Fremde Releases (Alben, Buecher, andere Serien) nie auf den
             # gesuchten Titel umschreiben – sonst nimmt Radarr/Sonarr sie an.
             if not release_belongs_to(orig_title, unique_titles + [canonical_title]):
+                continue
+            # "Film 2 (2018)" ist bei der Suche nach "Film 2017" ein anderer Teil.
+            if arr_kind == "movie" and is_other_part(orig_title, unique_titles + [canonical_title]):
                 continue
             orig_norm = normalize_for_search(orig_title)
             # ASCII-normalisierter Vergleich (türkische Sonderzeichen ignorieren)
@@ -4007,64 +4413,7 @@ def torznab_proxy():
                     and not any(c in canonical_title for c in TR_CHARS)):
                 continue
 
-            # ── Neuen Titel zusammenbauen ──
-            # Strategie: Nur den Filmname-Teil des Torrent-Titels ersetzen,
-            # den Rest (Jahr, Qualität, Release-Group) beibehalten.
-            # Dazu finden wir die Position ab der Meta-Info beginnt.
-
-            # Jahr extrahieren (z.B. "1976", "(1976)", "[1976]")
-            # Nur echte Jahre (19xx/20xx) – "1080p" oder "2160p" sind keine Jahreszahl.
-            year_match = re.search(r'[\(\[]?(?<!\d)((?:19|20)\d{2})(?![\dpP])[\)\]]?', orig_title)
-            year_str = ""
-            meta_start = len(orig_title)
-            if year_match:
-                year_str = year_match.group(0)  # z.B. "(1976)" oder "1976"
-                meta_start = year_match.start()
-
-            # Staffelmarker muessen Teil des Suffix bleiben. Tuerkische Tracker
-            # verwenden neben S01 auch "Sezon 1" und "1. Sezon".
-            season_marker = re.search(
-                r'\bS\d{1,2}(?:\s*E\d{1,3})?(?:\s*-\s*S?\d{1,2})?\b|'
-                r'\bSezon\s*0?\d{1,2}\b|\b\d{1,2}\.\s*Sezon\b',
-                orig_title,
-                re.IGNORECASE,
-            )
-            if season_marker and season_marker.start() < meta_start:
-                meta_start = season_marker.start()
-
-            # Falls kein Jahr/Staffelmarker gefunden: Meta beginnt beim ersten Quality-Token
-            if not year_match:
-                first_q = QUALITY_RE.search(orig_title)
-                if first_q and first_q.start() < meta_start:
-                    meta_start = first_q.start()
-
-            # Alles ab meta_start ist der "Suffix" (Jahr + Quality + Release-Group)
-            suffix = orig_title[meta_start:].strip()
-
-            # Tuerkische Staffelnotation in Sonarrs erwartetes Sxx umwandeln.
-            suffix = re.sub(
-                r'^Sezon\s*0?(\d{1,2})\b',
-                lambda m: f"S{int(m.group(1)):02d}",
-                suffix,
-                flags=re.IGNORECASE,
-            )
-            suffix = re.sub(
-                r'^(\d{1,2})\.\s*Sezon\b',
-                lambda m: f"S{int(m.group(1)):02d}",
-                suffix,
-                flags=re.IGNORECASE,
-            )
-
-            # Falls query ein Jahr enthält, aber der Orig-Titel keins hat → Jahr aus Query nehmen
-            if not year_match:
-                q_year = re.search(r'\b((?:19|20)\d{2})\b', query)
-                # "The Prince (2023)" + "2023" wuerde Sonarr verwirren.
-                if q_year and q_year.group(1) not in canonical_title:
-                    year_str = q_year.group(1)
-                    suffix = f"{year_str} {suffix}" if suffix else year_str
-
-            # Neuer Titel: kanonischer Titel + Suffix (enthält Jahr, Qualität, Release-Group)
-            new_title = f"{canonical_title} {suffix}" if suffix else canonical_title
+            new_title = build_rewritten_title(orig_title, canonical_title, query)
             t_el.text = new_title
             rewritten += 1
             logger.debug(f"[REWRITE] '{orig_title}' → '{new_title}'")
@@ -4074,6 +4423,8 @@ def torznab_proxy():
             merged = etree.tostring(rewrite_tree, xml_declaration=True, encoding="UTF-8")
     except Exception as e:
         logger.error(f"[REWRITE] Fehler beim Titel-Rewrite: {e}")
+
+    merged = tag_turkish_audio(merged)
 
     # In Cache speichern
     result_cache.set(params, merged)
